@@ -1,0 +1,188 @@
+---
+title: "Full Accumulated Analysis"
+author: "Sohail and Dooly"
+format: 
+  html:
+    embed-resources: true
+---
+# Full Accumulated Analysis
+
+## Data Info
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## Basic Data Verification with Sample File
+
+```{r}
+# Necessary Libraries 
+library(tidyverse)
+library(ggplot2)
+library(tidymodels)
+library(dplyr)
+library(arrow)
+library(lubridate)
+
+
+# Sample data -- To check verify claims of MT Data Readme File
+df <- read.csv("./SD-20261117A (Sample - Route 10 Stop-Level APC).csv")
+view(df)
+```
+Results: 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## Full Data Explore
+```{r}
+# Full Data of Route 10 from Jan 1 2026 to Nov 30 2026
+full_df <- read.csv("../Post-MT_Data_Work_Important/SD-20261117A (Route 10 Stop-Level APC).csv")
+view(full_df) # Its complete data, its justs showing a slice of 3 months as its huge
+```
+
+```{r}
+# Coverage confirmation -- to check if it matches the readme file
+full_df$date <- as.Date(full_df$date) # easily I can sort dates later 
+all_days <- seq(as.Date("2026-01-01"), as.Date("2026-11-30"), by = "day") # seeing if it matches 
+missing_days <- all_days[!all_days %in% full_df$date]  # Just to check if there's any missing days where Bus didnt show up
+
+
+range(full_df$date)                       # To check is the range correct
+table(format(full_df$date, "%Y-%m"))      # rows per month: should show all 11 months (roughly 245k-277k rows per each month) 
+
+
+print(all_days) # Looks Good, verified 
+print(missing_days) # Only one, it just means they did not record 
+```
+
+
+
+```{r}
+# Naming the coliumns with Simple Types
+# WHY: short, clear names make every later line easier to read and check.
+full_df <- full_df %>%
+  rename(service_day   = service_day,               # type of service day: WK / SAT / SUN / HOL / RED
+         direction     = dir,
+         path_taken    = pattern,                                          # N or S
+         bus_id        = veh,               # bus number
+         bus_daily_schedule       = block,             # one bus's whole day of work (all the trips that bus runs)
+         Operator_shift  = run,               # the operator's work assignment
+         stop_position_in_day   = block_stop_order,  # position of the stop across the bus's whole day
+         stop_position_in_trip  = stop_seq,          # position of the stop within ONE trip
+         stop_id       = site_id,           # the number posted at the stop
+         stop_name     = stop,
+         delay_sec = adherence,         # RAW: scheduled - actual departure, so NEGATIVE = LATE
+         riders_on     = board,             # people who got on at the stop
+         riders_off    = alight,            # people who got off at the stop
+         riders_aboard = departure_load) %>%   # people on the bus when it left the stop
+  select(-line_id)                          # always 10, tells us nothing
+```
+
+```{r}
+ # Rename srv to service day so its clear
+full_df <- full_df %>% rename(service_day = srv)
+
+# Day of the week from the date (date is the SERVICE day, so after-midnight trips count toward the day they started)
+full_df$day <- factor(format(full_df$date, "%a"),
+                      levels = c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"))   # fixes Mon-Sun order
+
+# Days and rows per service day
+full_df %>% group_by(service_day) %>% summarise(days = n_distinct(date), rows = n())
+
+# Do service days match the real day of the week?
+table(day = full_df$day, service_day = full_df$service_day)
+
+# Rows per month
+full_df %>% count(month = as.integer(format(date, "%m")))
+```
+
+
+
+
+
+
+```{r}
+# (b) Check the raw codes against the real day of the week FIRST (before relabeling)
+table(day = full_df$day, service_day = full_df$service_day)
+
+# (c) Clearer labels. SAT and SUN are combined into Weekend; `day` still tells Saturday from Sunday.
+full_df$service_day <- factor(
+  case_when(full_df$service_day == "WK"  ~ "Weekday",
+            full_df$service_day %in% c("SAT", "SUN") ~ "Weekend",
+            full_df$service_day == "HOL" ~ "Holiday",
+            full_df$service_day == "RED" ~ "Reduced Service"),
+  levels = c("Weekday", "Weekend", "Holiday", "Reduced Service"))   # fixed order for tables and charts
+
+# (d) Days and rows per service day
+full_df %>% group_by(service_day) %>% summarise(days = n_distinct(date), rows = n())
+```
+```{r}
+library(ggplot2)   # plotting (install once: install.packages("ggplot2"))
+
+# ---------- PREP: one row per DATE with the number of real trips that day ----------
+# WHY trips and not rows: rows are stop visits, so a longer pattern would look like "more service".
+trips_per_date <- full_df %>%
+  group_by(date, day, service_day) %>%
+  summarise(trips = n_distinct(trip), .groups = "drop")      # a trip number on a date = one real trip
+
+```
+
+
+
+```{r}
+# One dot = one calendar date. Dots show the spread (holidays/reduced days stand out), not just an average.
+ggplot(trips_per_date, aes(day, trips, colour = service_day)) +
+  geom_jitter(width = 0.2, height = 0, size = 2, alpha = 0.7) +        # jitter: spread dots sideways so they don't overlap
+  stat_summary(fun = median, geom = "crossbar", width = 0.6,           # black bar = the median date for that day of week
+               colour = "black", linewidth = 0.3) +
+  expand_limits(y = 0) +                                               # start the axis at 0 so gaps aren't exaggerated
+  labs(title = "Trips run per day, by day of week",
+       subtitle = "Each dot is one date; black bar = median",
+       x = NULL, y = "Real trips that day", colour = "Service day") +
+  theme_minimal()
+```
+
+```{r}
+#  VIZ 3 (creative): Calendar heatmap of the whole year 
+
+# One square per date. Darker = more trips. Shows holidays, the missing day, and schedule changes in one glance.
+cal <- data.frame(date = seq(as.Date("2026-01-01"), as.Date("2026-11-30"), by = "day")) %>%
+  left_join(trips_per_date, by = "date") %>%                       # the missing day (Jun 14) stays blank
+  mutate(week = as.integer(format(date, "%U")),                    # week of the year (weeks start on Sunday)
+         dow  = factor(format(date, "%a"), levels = rev(c("Sun","Mon","Tue","Wed","Thu","Fri","Sat"))))
+ggplot(cal, aes(week, dow, fill = trips)) +
+  geom_tile(colour = "white", linewidth = 0.6) +
+  scale_fill_viridis_c(na.value = "grey85", name = "Trips") +      # grey = no data
+  labs(title = "Trips run per day, Jan-Nov 2026", subtitle = "Grey = no data (June 14)", x = "Week of year", y = NULL) +
+  theme_minimal() + theme(panel.grid = element_blank())
+
+
+```
+
+
+
+
+
+
