@@ -1,0 +1,385 @@
+---
+title: "Exploration"
+output: html_document
+date: "2026-12-11"
+---
+```{r}
+library(arrow)
+library(dplyr)
+
+#CSV Loading
+ds <- open_dataset("/Users/dooleykim/Downloads/route_10_apc_enriched.parquet")
+
+# 2. Clean it -adherance means that it's late. Filter out extremes
+clean_ds <- ds |>
+  mutate(delay_min = -adherence / 60) |>
+  filter(!is.na(delay_min), delay_min >= -15, delay_min <= 60)
+
+# 3. Quick check: average & median delay by event window
+clean_ds |>
+  group_by(is_event_window) |>
+  summarise(
+    stops = n(),
+    median_late = median(delay_min),
+    avg_late = mean(delay_min)
+  ) |>
+  collect()
+```
+```{r}
+
+con <- dbConnect(duckdb())
+
+summary_table <- dbGetQuery(
+  con,
+  "SUMMARIZE SELECT * FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')"
+)
+
+View(summary_table)
+```
+
+```{r}
+#looks at stop count grouped by direction, service schedule, and whether there's an event at the time
+dbGetQuery(con, "
+  SELECT dir, srv, is_event_window, COUNT(*) AS n_stops
+  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+  GROUP BY dir, srv, is_event_window
+  ORDER BY n_stops DESC
+")
+
+dbDisconnect(con, shutdown = TRUE)
+```
+
+```{r}
+#query helps me understand the ideas behind a run or a block better
+con <- dbConnect(duckdb())
+
+dbGetQuery(con, "
+  WITH block_summary AS (
+    SELECT
+      date,
+      block,
+      COUNT(DISTINCT trip) AS n_trips,
+      COUNT(DISTINCT run)  AS n_runs
+    FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+    WHERE block IS NOT NULL
+    GROUP BY date, block
+  )
+  SELECT
+    COUNT(*)                        AS n_block_days,
+    ROUND(MEDIAN(n_trips), 1)       AS median_trips_per_block,
+    ROUND(AVG(n_trips), 1)          AS mean_trips_per_block,
+    MAX(n_trips)                    AS max_trips_per_block,
+    ROUND(MEDIAN(n_runs), 1)        AS median_runs_per_block,
+    MAX(n_runs)                     AS max_runs_per_block,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE n_runs > 1) / COUNT(*), 1) AS pct_blocks_with_driver_handoff
+  FROM block_summary
+")
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+
+# delays in relation to the weather.
+con <- dbConnect(duckdb())
+
+wx_delay <- dbGetQuery(con, "
+  SELECT
+    CASE
+      WHEN snowfall > 0      THEN 'Snow'
+      WHEN precipitation > 0 THEN 'Rain / Precip'
+      ELSE 'Dry / Clear'
+    END AS weather_type,
+    COUNT(*)                                          AS n_stops,
+    ROUND(MEDIAN(-adherence / 60.0), 2)               AS median_late_min,
+    ROUND(AVG(-adherence / 60.0), 2)                  AS mean_late_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2)  AS p90_late_min,
+    ROUND(AVG(temperature_2m), 1)                     AS avg_temp_f,
+    ROUND(AVG(wind_speed_10m), 1)                   AS avg_wind_mph
+  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+  WHERE adherence IS NOT NULL
+  GROUP BY 1
+  ORDER BY median_late_min DESC
+")
+
+print(wx_delay)
+```
+```{r}
+library(ggplot2)
+
+ggplot(wx_delay, aes(x = reorder(weather_type, median_late_min), y = median_late_min, fill = weather_type)) +
+  geom_col(show.legend = FALSE, width = 0.6) +
+  geom_text(aes(label = paste0(median_late_min, "m")), hjust = -0.15) +
+  coord_flip() +
+  expand_limits(y = max(wx_delay$median_late_min) * 1.15) +
+  labs(
+    title = "Route 10 Median Delay by Weather Condition",
+    x = NULL,
+    y = "Median Delay (Minutes, + = Late)"
+  ) +
+  theme_minimal(base_size = 12)
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+# makes the open mateo weather codes, much easier to understand
+con <- dbConnect(duckdb())
+
+dbExecute(con, "
+  COPY (
+    SELECT
+      *,
+      CASE CAST(weather_code AS INTEGER)
+        WHEN 0  THEN 'Clear sky'
+        WHEN 1  THEN 'Mainly clear'
+        WHEN 2  THEN 'Partly cloudy'
+        WHEN 3  THEN 'Overcast'
+        WHEN 45 THEN 'Fog'
+        WHEN 48 THEN 'Depositing rime fog'
+        WHEN 51 THEN 'Light drizzle'
+        WHEN 53 THEN 'Moderate drizzle'
+        WHEN 55 THEN 'Dense drizzle'
+        WHEN 56 THEN 'Light freezing drizzle'
+        WHEN 57 THEN 'Dense freezing drizzle'
+        WHEN 61 THEN 'Slight rain'
+        WHEN 63 THEN 'Moderate rain'
+        WHEN 65 THEN 'Heavy rain'
+        WHEN 66 THEN 'Light freezing rain'
+        WHEN 67 THEN 'Heavy freezing rain'
+        WHEN 71 THEN 'Slight snow fall'
+        WHEN 73 THEN 'Moderate snow fall'
+        WHEN 75 THEN 'Heavy snow fall'
+        WHEN 77 THEN 'Snow grains'
+        WHEN 80 THEN 'Slight rain showers'
+        WHEN 81 THEN 'Moderate rain showers'
+        WHEN 82 THEN 'Violent rain showers'
+        WHEN 85 THEN 'Slight snow showers'
+        WHEN 86 THEN 'Heavy snow showers'
+        WHEN 95 THEN 'Thunderstorm'
+        WHEN 96 THEN 'Thunderstorm with slight hail'
+        WHEN 99 THEN 'Thunderstorm with heavy hail'
+        ELSE COALESCE(CAST(weather_code AS VARCHAR), 'Unknown')
+      END AS weather_desc
+    FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+  ) TO '/Users/dooleykim/Downloads/route_10_apc_readable_weather.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD);
+")
+```
+
+```{r}
+#Does a similar thing to our previous graph
+dbGetQuery(con, "
+  SELECT
+    weather_code,
+    weather_desc,
+    COUNT(*)                                         AS n_stops,
+    ROUND(MEDIAN(-adherence / 60.0), 2)              AS median_late_min,
+    ROUND(AVG(-adherence / 60.0), 2)                 AS mean_late_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2) AS p90_late_min
+  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_readable_weather.parquet')
+  WHERE adherence IS NOT NULL
+  GROUP BY weather_code, weather_desc
+  ORDER BY n_stops DESC
+")
+
+dbDisconnect(con, shutdown = TRUE)
+```
+
+```{r}
+#testing for data quality looking at absence of coordinates or delay as well as ridership
+con <- dbConnect(duckdb())
+p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
+
+# 1. Daily volume & adherence completeness
+daily_counts <- dbGetQuery(con, sprintf("
+  SELECT
+    date,
+    srv,
+    COUNT(*) AS n_stops,
+    COUNT(DISTINCT trip) AS n_trips,
+    COUNT(adherence) AS n_with_adherence,
+    ROUND(100.0 * COUNT(adherence) / COUNT(*), 1) AS pct_adherence
+  FROM read_parquet('%s')
+  GROUP BY date, srv
+  ORDER BY date, srv
+", p))
+
+# 2. Ridership & coordinate sanity counts
+apc_sanity <- dbGetQuery(con, sprintf("
+  SELECT
+    COUNT(*) AS total_rows,
+    COUNT(*) FILTER (WHERE board < 0 OR alight < 0 OR departure_load < 0) AS neg_counts,
+    COUNT(*) FILTER (WHERE departure_load > 100) AS high_load_gt100,
+    COUNT(*) FILTER (WHERE lat_deg IS NULL OR lng_deg IS NULL) AS missing_coords,
+    COUNT(*) FILTER (WHERE adherence IS NULL) AS missing_adherence
+  FROM read_parquet('%s')
+", p))
+
+# 3. Stop sequence ordering check within trips
+seq_check <- dbGetQuery(con, sprintf("
+  WITH ordered AS (
+    SELECT
+      date, trip, stop_seq,
+      LAG(stop_seq) OVER (PARTITION BY date, trip ORDER BY block_stop_order) AS prev_seq
+    FROM read_parquet('%s')
+  )
+  SELECT
+    COUNT(*) FILTER (WHERE prev_seq IS NOT NULL AND stop_seq <= prev_seq) AS out_of_order_stops
+  FROM ordered
+", p))
+
+print(head(daily_counts, 10))
+print(apc_sanity)
+print(seq_check)
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+#compares Weekends and weekdays
+
+con <- dbConnect(duckdb())
+
+dbExecute(con, "
+  COPY (
+    SELECT
+      *,
+      CASE
+        WHEN EXTRACT(DOW FROM date) IN (0, 6) THEN 'Weekend'
+        ELSE 'Weekday'
+      END AS day_type
+    FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+  ) TO '/Users/dooleykim/Downloads/route_10_apc_enriched_daytype.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD);
+")
+
+# Check counts and delay summary for Weekday vs. Weekend
+dbGetQuery(con, "
+  SELECT
+    day_type,
+    COUNT(*)                                          AS n_stops,
+    ROUND(MEDIAN(-adherence / 60.0), 2)               AS median_late_min,
+    ROUND(AVG(-adherence / 60.0), 2)                  AS mean_late_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2)  AS p90_late_min
+  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched_daytype.parquet')
+  WHERE adherence IS NOT NULL
+  GROUP BY day_type
+  ORDER BY day_type
+")
+
+dbDisconnect(con, shutdown = TRUE)
+```
+
+```{r plot-daytype-delay}
+library(DBI)
+library(duckdb)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+con <- dbConnect(duckdb())
+
+daytype_stats <- dbGetQuery(con, "
+  SELECT
+    day_type,
+    ROUND(MEDIAN(-adherence / 60.0), 2)              AS median_late_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2) AS p90_late_min
+  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched_daytype.parquet')
+  WHERE adherence IS NOT NULL
+  GROUP BY day_type
+")
+
+dbDisconnect(con, shutdown = TRUE)
+
+daytype_long <- daytype_stats |>
+  pivot_longer(
+    cols = c(median_late_min, p90_late_min),
+    names_to = "metric",
+    values_to = "minutes"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      median_late_min = "Median (50th pct)",
+      p90_late_min = "Tail / P90 (90th pct)"
+    )
+  )
+
+ggplot(daytype_long, aes(x = day_type, y = minutes, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.65), width = 0.55) +
+  geom_text(
+    aes(label = paste0(minutes, "m")),
+    position = position_dodge(width = 0.65),
+    vjust = -0.35,
+    size = 3.5
+  ) +
+  labs(
+    title = "Route 10 Delay: Weekday vs. Weekend",
+    subtitle = "Positive values indicate running behind schedule",
+    x = NULL,
+    y = "Delay (Minutes)",
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r plot-event-window}
+library(arrow)
+library(dplyr)
+library(ggplot2)
+
+event_df <- open_dataset("/Users/dooleykim/Downloads/route_10_apc_enriched.parquet") |>
+  mutate(delay_min = -adherence / 60) |>
+  filter(!is.na(delay_min), delay_min >= -15, delay_min <= 60, !is.na(is_event_window)) |>
+  select(is_event_window, delay_min) |>
+  collect() |>
+  mutate(is_event_window = as.factor(is_event_window))
+
+ggplot(event_df, aes(x = is_event_window, y = delay_min, fill = is_event_window)) +
+  geom_boxplot(outlier.alpha = 0.15, width = 0.5, show.legend = FALSE) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3, fill = "white") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  labs(
+    title = "Delay Distribution by Event Window",
+    subtitle = "Filtered to [-15, 60] minutes; diamond = mean, dashed line = on-time (0m)",
+    x = "Event Window (is_event_window)",
+    y = "Delay (Minutes, + = Late)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r plot-load-profile}
+library(DBI)
+library(duckdb)
+library(ggplot2)
+
+con <- dbConnect(duckdb())
+
+load_profile <- dbGetQuery(con, "
+  SELECT
+    dir,
+    stop_seq,
+    ROUND(AVG(departure_load), 1) AS avg_load,
+    COUNT(*) AS n_obs
+  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+  WHERE departure_load IS NOT NULL
+    AND departure_load >= 0
+    AND departure_load <= 100
+    AND stop_seq IS NOT NULL
+  GROUP BY dir, stop_seq
+  HAVING COUNT(*) >= 30
+  ORDER BY dir, stop_seq
+")
+
+dbDisconnect(con, shutdown = TRUE)
+
+ggplot(load_profile, aes(x = stop_seq, y = avg_load, color = dir)) +
+  geom_line(linewidth = 0.9, alpha = 0.9) +
+  labs(
+    title = "Average Departure Load by Stop Sequence",
+    subtitle = "Stops with at least 30 observations; departure load capped at 100",
+    x = "Stop Sequence (stop_seq)",
+    y = "Average Departure Load (Passengers)",
+    color = "Direction"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
