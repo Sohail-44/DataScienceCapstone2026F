@@ -1,26 +1,70 @@
 ---
 title: "Full Accumulated Analysis"
-author: "Sohail and Dooly"
+author: "Sohail"
 format: 
   html:
     embed-resources: true
 ---
 # Full Accumulated Analysis
 
-## Data Info
+## Data Info ((Source : Official data obtained from Metro Transit's Route 10 Data Request)
+
+- *Units of Observation* :  Each row is one bus visiting one stop on one trip on one day. It shows when the bus was scheduled to be there, when it actually arrived and left, and how many passengers got on and off.
+
+- *Variables (Columns)*:
+
+      • date: The service day. Trips running after midnight belong to the previous day’s service (see the note on times
+      below).
+      • srv: Type of service day: WK (weekday), SAT (Saturday), SUN (Sunday), HOL (holiday), or RED (reduced
+      service).
+      • line_id: Route number (always 10).
+      • dir: Direction of travel (N = northbound, S = southbound).
+      • pattern: The path the trip follows. Different patterns on the same route may serve different stops or end at
+      different places.
+      • block: The bus’s assignment for the whole day. One block covers all the trips a single bus runs.
+      • run: The operator’s work assignment.
+      • trip: Identifies one scheduled one-way trip. The same trip number repeats on each day it runs.
+      • veh: The bus number.
+      • block_stop_order: The order of this stop among all of that bus’s stops for the day. Use it to put stops in order.
+      • stop_seq: The order of this stop along the trip’s path.
+      • site_id: Stop number, which matches the stop number posted at the stop.
+      • stop: Stop name.
+      • time_point: Filled in only at major scheduled stops (time points), where buses are expected to keep to the
+      published schedule. Blank at other stops.
+      • lat / lng: Stop location. Divide by 10,000,000 to get standard map coordinates (for example, 449695316
+      becomes 44.9695316).
+      • sched_time: Scheduled time at the stop.
+      • act_arrive: Time the bus actually arrived.
+      • act_depart: Time the bus actually left.
+      • adherence: How far off schedule the bus was when it left, in seconds (scheduled time minus actual departure
+      time). Negative means late; positive means early. For example, −120 is two minutes late.
+      • board: Passengers who got on at the stop.
+      • alight: Passengers who got off at the stop.
+      • departure_load: Passengers on board when the bus left the stop.
 
 
+*Important Notes*:
 
-
-
-
-
-
-
-
-
-
-
+      • This data will not add up to official ridership. Our official ridership figures fill in estimates for trips where
+      counts are missing. This file has no filled-in values: it shows only what the passenger counters recorded at each
+      stop. Totals from this file will be lower than, and should not be compared directly with, official ridership numbers.
+      • Blank is not zero. About 7% of stop visits have no passenger counts, and about 10% have no recorded arrival
+      or departure times. A blank means nothing was recorded, not that no one rode or the bus did not stop. Leave
+      blanks out of averages instead of treating them as zero.
+      • Do not add up departure_load. It is the number of people on board at a moment in time. Adding it across
+      stops would count the same riders many times. Use board and alight for totals; use departure_load to find the
+      busiest points along a trip.
+      • Times can go past 24:00. Trips that run after midnight are recorded on the day their service began, with times
+      such as 25:37:00 (1:37 a.m. the next morning). Keep this in mind when grouping by hour or by date.
+      • Some stop visits appear twice. If a bus is swapped partway through a trip, the same stop can appear more
+      than once for the same trip, sometimes with different bus numbers. Check date, trip, and stop before combining
+      rows so you do not double count.
+      • Counts are estimates. Automatic passenger counters are reliable overall, but any single stop visit can be
+      miscounted. Results are most dependable when combined across many trips or days.
+      • Schedules changed during the year. Trip numbers, patterns, and scheduled times can change between
+      seasonal schedule changes, so compare trips within the same schedule period when possible.
+    
+    
 
 
 
