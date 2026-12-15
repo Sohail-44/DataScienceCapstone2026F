@@ -1,0 +1,692 @@
+```{r}
+library(shiny)
+library(DBI)
+library(duckdb)
+library(dplyr)
+library(ggplot2)
+library(plotly)
+library(leaflet)
+library(forcats)
+
+apc_path <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
+
+corridor_sql <- "
+  CASE
+    WHEN TRIM(CAST(pattern AS VARCHAR)) IN ('LMRLNOT100', 'NOT1LMRL00') THEN 'Northtown — Direct (48-56 stops)'
+    WHEN TRIM(CAST(pattern AS VARCHAR)) IN ('LMRLNOT111', 'NOT1LMRL51') THEN 'Northtown — Extended Loop (59-67 stops)'
+    WHEN TRIM(CAST(pattern AS VARCHAR)) IN ('LMRL53TA12', '53TALMRL00', 'LMRL53TA00', '7SNI53TA00', '53TA7SNI00') THEN '53rd Ave NE Short-Turn (36-45 stops)'
+    WHEN TRIM(CAST(pattern AS VARCHAR)) LIKE '%41CE%' OR TRIM(CAST(pattern AS VARCHAR)) LIKE '%50CE%' THEN 'Columbia Heights / Central Short-Turn'
+    WHEN TRIM(CAST(pattern AS VARCHAR)) LIKE '%22QA%' THEN 'Edison High School Trip'
+    ELSE 'Other Short-Turn'
+  END
+"
+
+ev_cat_sql <- "
+  CASE
+    WHEN NOT COALESCE(TRY_CAST(is_event_window AS BOOLEAN), FALSE) THEN 'No Event (Baseline)'
+    WHEN EXTRACT(MONTH FROM TRY_CAST(apc_ts AS TIMESTAMP)) IN (1, 2, 3, 4, 5, 10, 11, 12)
+         AND regexp_matches(
+           LOWER(COALESCE(CAST(active_event_types AS VARCHAR), '') || ' ' ||
+                 COALESCE(CAST(active_venues AS VARCHAR), '') || ' ' ||
+                 COALESCE(CAST(active_events AS VARCHAR), '')),
+           '(timberwolves|wolves|nba|target center)'
+         ) THEN 'Timberwolves'
+    WHEN EXTRACT(MONTH FROM TRY_CAST(apc_ts AS TIMESTAMP)) IN (1, 2, 8, 9, 10, 11, 12)
+         AND regexp_matches(
+           LOWER(COALESCE(CAST(active_event_types AS VARCHAR), '') || ' ' ||
+                 COALESCE(CAST(active_venues AS VARCHAR), '') || ' ' ||
+                 COALESCE(CAST(active_events AS VARCHAR), '')),
+           '(vikings|nfl|u\\.s\\. bank|us bank)'
+         ) THEN 'Vikings'
+    WHEN EXTRACT(MONTH FROM TRY_CAST(apc_ts AS TIMESTAMP)) BETWEEN 3 AND 10
+         AND regexp_matches(
+           LOWER(COALESCE(CAST(active_event_types AS VARCHAR), '') || ' ' ||
+                 COALESCE(CAST(active_venues AS VARCHAR), '') || ' ' ||
+                 COALESCE(CAST(active_events AS VARCHAR), '')),
+           '(twins|mlb|target field)'
+         ) THEN 'Twins'
+    WHEN TRIM(
+      COALESCE(CAST(active_event_types AS VARCHAR), '') ||
+      COALESCE(CAST(active_venues AS VARCHAR), '') ||
+      COALESCE(CAST(active_events AS VARCHAR), '')
+    ) <> '' THEN 'Concerts'
+    ELSE 'Event Window (Other)'
+  END
+"
+
+init_con <- dbConnect(duckdb())
+meta_pats <- dbGetQuery(init_con, sprintf("
+  SELECT TRIM(CAST(pattern AS VARCHAR)) AS pattern_id, dir, (%s) AS corridor, COUNT(*) AS n
+  FROM read_parquet('%s') WHERE pattern IS NOT NULL GROUP BY 1, 2, 3 ORDER BY n DESC
+", corridor_sql, apc_path))
+meta_months <- dbGetQuery(init_con, sprintf("
+  SELECT strftime(TRY_CAST(apc_ts AS TIMESTAMP), '%%Y-%%m') AS ym, COUNT(*) AS n
+  FROM read_parquet('%s') WHERE TRY_CAST(apc_ts AS TIMESTAMP) IS NOT NULL GROUP BY 1 ORDER BY 1
+", apc_path))
+dbDisconnect(init_con, shutdown = TRUE)
+
+corridor_choices <- c(
+  "Northtown — Extended Loop (59-67 stops)", "Northtown — Direct (48-56 stops)",
+  "53rd Ave NE Short-Turn (36-45 stops)", "Columbia Heights / Central Short-Turn",
+  "Edison High School Trip", "Other Short-Turn"
+)
+month_choices <- c("All Months" = "ALL", setNames(meta_months$ym, sprintf("%s (%s)", meta_months$ym, format(meta_months$n, big.mark = ","))))
+ev_choices <- c("All Stops (Event + Baseline)" = "ALL", "All Events Combined" = "ANY_EVENT", "No Event (Baseline)" = "No Event (Baseline)", "Timberwolves", "Vikings", "Twins", "Concerts")
+metric_choices <- c("P90 Tail Delay (min)" = "p90", "Median Delay (min)" = "p50", "Avg Board + Alight (pax)" = "pax")
+
+classify_lever_bucket <- function(lever_vec) {
+  case_when(
+    grepl("^Consolidate into", lever_vec) ~ "Stop Consolidation",
+    lever_vec == "Event-Day Service / Buffer" ~ "Event-Day Service / Buffer",
+    lever_vec == "Signal Priority / TSP" ~ "Signal Priority / TSP",
+    lever_vec == "Schedule Runtime / Layover" ~ "Schedule Runtime / Layover",
+    TRUE ~ "Monitor / Targeted Tuning"
+  )
+}
+
+lever_colors <- c(
+  "Stop Consolidation"         = "#C0392B",
+  "Event-Day Service / Buffer" = "#F58518",
+  "Signal Priority / TSP"      = "#8E44AD",
+  "Schedule Runtime / Layover" = "#1F4E78",
+  "Monitor / Targeted Tuning"  = "#7F8C8D"
+)
+
+safe_txt <- function(x) {
+  x <- ifelse(is.na(x) | !nzchar(x), "", as.character(x))
+  gsub("[<>]", "", x)
+}
+
+compact_stop_tag <- function(stop_name) {
+  s <- trimws(safe_txt(stop_name))
+  if (!nzchar(s)) return("Stop")
+  s <- sub("^(Central Ave NE|Nicollet Mall|University Ave( NE)?|Monroe St NE|Osborne Rd NE|81st Ave NE|85th Ave NE|79th Ave NE|73rd Ave NE|72nd Ave NE) +", "", s, ignore.case = TRUE)
+  s <- sub(" *&.*$", "", s)
+  substr(s, 1, 14)
+}
+
+ui <- fluidPage(
+  titlePanel("Route 10 Corridor Bottleneck & Event Tail Explorer"),
+  sidebarLayout(
+    sidebarPanel(
+      width = 3,
+      selectInput("dir", "Direction:", c("Northbound" = "N", "Southbound" = "S", "Both Directions" = "BOTH"), "N"),
+      selectInput("corridor", "Corridor / Path:", corridor_choices, corridor_choices[1]),
+      selectInput("pattern", "Pattern:", c("All Patterns" = "ALL")),
+      selectInput("month", "Month:", month_choices, "ALL"),
+      selectInput("ev", "Event Filter:", ev_choices, "ALL"),
+      selectInput("stat", "Metric:", metric_choices, "p90"),
+      selectInput("day_type", "Day Type:", c("All Days" = "ALL", "Weekdays" = "WEEKDAY", "Weekends" = "WEEKEND"), "ALL")
+    ),
+    mainPanel(
+      width = 9,
+      wellPanel(style = "padding: 10px 14px; margin-bottom: 12px;", uiOutput("summary_strip")),
+      tabsetPanel(
+        tabPanel(
+          "1. External vs. Internal",
+          br(),
+          radioButtons(
+            "rq1_mode", "Breakdown View:",
+            choices = c("Regimes (Weather & Events)" = "regimes", "Temperature Bands" = "temp", "Monthly Event Lift" = "monthly"),
+            selected = "regimes", inline = TRUE
+          ),
+          plotlyOutput("rq1_primary", height = "370px"),
+          br(),
+          plotlyOutput("rq1_events", height = "300px")
+        ),
+        tabPanel(
+          "2. Chronic Hotspots",
+          br(),
+          plotlyOutput("rq2_step_gain", height = "345px"),
+          uiOutput("clicked_stop_detail_ui"),
+          br(),
+          div(style = "max-height: 600px; overflow-y: auto; padding-bottom: 12px;", plotlyOutput("rq2_heatmap", height = "760px"))
+        ),
+        tabPanel(
+          "3. Actionable Planning & Map",
+          br(),
+          fluidRow(
+            column(5, plotlyOutput("rq3_levers", height = "435px")),
+            column(
+              7,
+              radioButtons(
+                "map_color_mode", NULL,
+                choices = c("Fill by Metric + Lever Ring" = "both", "Fill by Lever Bucket" = "lever"),
+                selected = "both", inline = TRUE
+              ),
+              leafletOutput("rq3_map", height = "405px")
+            )
+          ),
+          br(),
+          div(
+            style = "display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;",
+            h4(style = "margin:0;", "Top Candidate Stops & Planning Levers"),
+            downloadButton("download_levers_csv", "Download CSV", class = "btn-sm")
+          ),
+          uiOutput("rq3_lever_counts_ui"),
+          div(style = "max-height: 260px; overflow-y: auto;", tableOutput("rq3_lever_table"))
+        ),
+        tabPanel(
+          "4. Directional Comparison",
+          br(),
+          div(
+            style = "display:flex; gap:24px; flex-wrap:wrap; align-items:center;",
+            radioButtons(
+              "rq4_mode", "Hourly View:",
+              choices = c("NB vs. SB Curves" = "curves", "Net Spread (NB − SB)" = "spread"),
+              selected = "curves", inline = TRUE
+            ),
+            radioButtons(
+              "rq4_pair_scope", "Paired Stops:",
+              choices = c("Top 25 Largest Spreads" = "top25", "All Paired Stops" = "all"),
+              selected = "top25", inline = TRUE
+            )
+          ),
+          plotlyOutput("rq4_hourly", height = "310px"),
+          br(),
+          plotlyOutput("rq4_paired", height = "520px")
+        )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+  con <- dbConnect(duckdb())
+  dbExecute(con, sprintf("CREATE OR REPLACE TEMP VIEW r10 AS SELECT * FROM read_parquet('%s')", apc_path))
+  session$onSessionEnded(function() try(dbDisconnect(con, shutdown = TRUE), silent = TRUE))
+
+  observe({
+    sub <- meta_pats |> filter(corridor == input$corridor, input$dir == "BOTH" | dir == input$dir) |>
+      group_by(pattern_id) |> summarise(n = sum(n), .groups = "drop") |> arrange(desc(n))
+    ch <- c("All Patterns" = "ALL", setNames(sub$pattern_id, sprintf("%s (%s)", sub$pattern_id, format(sub$n, big.mark = ","))))
+    updateSelectInput(session, "pattern", choices = ch, selected = if (isolate(input$pattern) %in% ch) isolate(input$pattern) else "ALL")
+  })
+
+  build_cte <- function(include_ev_filter = TRUE) {
+    dir_f <- if (input$dir == "BOTH") "dir IN ('N','S')" else sprintf("dir = '%s'", input$dir)
+    pat_f <- if (input$pattern == "ALL") "1=1" else sprintf("TRIM(CAST(pattern AS VARCHAR)) = '%s'", gsub("'", "''", input$pattern))
+    mo_f  <- if (input$month == "ALL") "1=1" else sprintf("strftime(TRY_CAST(apc_ts AS TIMESTAMP), '%%Y-%%m') = '%s'", gsub("'", "''", input$month))
+    day_f <- switch(input$day_type,
+      "WEEKDAY" = "EXTRACT(DOW FROM TRY_CAST(apc_ts AS TIMESTAMP)) BETWEEN 1 AND 5",
+      "WEEKEND" = "EXTRACT(DOW FROM TRY_CAST(apc_ts AS TIMESTAMP)) IN (0,6)",
+      "1=1"
+    )
+    ev_f  <- if (!include_ev_filter || input$ev == "ALL") "1=1"
+             else if (input$ev == "ANY_EVENT") sprintf("(%s) <> 'No Event (Baseline)'", ev_cat_sql)
+             else sprintf("(%s) = '%s'", ev_cat_sql, gsub("'", "''", input$ev))
+
+    sprintf("
+      WITH filtered_r10 AS (
+        SELECT
+          CAST(date AS VARCHAR) AS trip_date,
+          CAST(trip AS VARCHAR) AS trip_id,
+          CAST(site_id AS VARCHAR) AS site_id,
+          dir,
+          CASE WHEN dir = 'N' THEN 'Northbound' ELSE 'Southbound' END AS dir_label,
+          TRIM(CAST(pattern AS VARCHAR)) AS pattern_id,
+          stop_seq,
+          stop,
+          TRY_CAST(lat_deg AS DOUBLE) AS lat,
+          TRY_CAST(lng_deg AS DOUBLE) AS lng,
+          COALESCE(TRY_CAST(is_event_window AS BOOLEAN), FALSE) AS ev_flag,
+          (%s) AS ev_cat,
+          strftime(TRY_CAST(apc_ts AS TIMESTAMP), '%%Y-%%m') AS ym,
+          TRY_CAST(temperature_2m AS DOUBLE) AS temp_f,
+          CASE
+            WHEN TRY_CAST(temperature_2m AS DOUBLE) IS NULL THEN 'Unknown'
+            WHEN TRY_CAST(temperature_2m AS DOUBLE) < 32 THEN 'Freezing (<32°)'
+            WHEN TRY_CAST(temperature_2m AS DOUBLE) < 50 THEN 'Cold (32–49°)'
+            WHEN TRY_CAST(temperature_2m AS DOUBLE) < 70 THEN 'Mild (50–69°)'
+            ELSE 'Warm (70°+)'
+          END AS temp_band,
+          COALESCE(TRY_CAST(rain AS DOUBLE), 0.0) AS rain,
+          COALESCE(TRY_CAST(snowfall AS DOUBLE), 0.0) AS snow,
+          COALESCE(CAST(split_part(COALESCE(NULLIF(TRIM(act_arrive),''), TRIM(sched_time)), ':', 1) AS INT) %% 24,
+                   EXTRACT(HOUR FROM TRY_CAST(apc_ts AS TIMESTAMP))) AS hr,
+          (-CAST(adherence AS DOUBLE) / 60.0) AS delay_min,
+          COALESCE(TRY_CAST(board AS DOUBLE), 0.0) + COALESCE(TRY_CAST(alight AS DOUBLE), 0.0) AS pax
+        FROM r10
+        WHERE adherence IS NOT NULL
+          AND (-CAST(adherence AS DOUBLE)/60.0) BETWEEN -15 AND 60
+          AND stop_seq IS NOT NULL
+          AND (%s) = '%s'
+          AND %s AND %s AND %s AND %s AND %s
+      )
+    ", ev_cat_sql, corridor_sql, gsub("'", "''", input$corridor), dir_f, pat_f, mo_f, day_f, ev_f)
+  }
+
+  filtered_cte <- reactive({ build_cte(include_ev_filter = TRUE) })
+
+  with_extra_cte <- function(cte_str, extra_cte_body) {
+    sub("\\)\\s*$", paste0("), ", extra_cte_body), cte_str)
+  }
+
+  output$summary_strip <- renderUI({
+    s <- dbGetQuery(con, paste0(filtered_cte(), "
+      SELECT COUNT(*) AS n, COUNT(DISTINCT dir||'-'||stop_seq) AS stops,
+        ROUND(MEDIAN(delay_min),2) AS p50, ROUND(QUANTILE_CONT(delay_min,0.9),2) AS p90,
+        ROUND(100*AVG(CASE WHEN delay_min>=15 THEN 1.0 ELSE 0.0 END),1) AS pct15,
+        ROUND(AVG(pax),2) AS pax FROM filtered_r10
+    "))
+    if (s$n == 0) return(HTML("<b>No observations match active filters.</b>"))
+    HTML(sprintf("<div style='display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;'>
+      <span><b>Median (P50):</b> %sm</span><span><b>P90 Tail:</b> %sm</span><span><b>Late 15+:</b> %s%%</span>
+      <span><b>Avg Pax:</b> %s</span><span><b>Stops:</b> %s</span><span><b>Obs:</b> %s</span></div>",
+      s$p50, s$p90, s$pct15, s$pax, s$stops, format(s$n, big.mark = ",")))
+  })
+
+  output$rq1_primary <- renderPlotly({
+    mode <- input$rq1_mode %||% "regimes"
+    if (mode == "temp") {
+      m_sql <- switch(input$stat, "p50" = "ROUND(MEDIAN(delay_min),2)", "pax" = "ROUND(AVG(pax),2)", "ROUND(QUANTILE_CONT(delay_min,0.9),2)")
+      df <- dbGetQuery(con, sprintf("%s
+        SELECT hr, temp_band, COUNT(*) AS n, %s AS val
+        FROM filtered_r10 WHERE hr BETWEEN 5 AND 23 GROUP BY 1,2 HAVING COUNT(*) >= 10 ORDER BY 1
+      ", filtered_cte(), m_sql))
+      if (nrow(df) == 0) return(plotly_empty())
+      df$temp_band <- factor(df$temp_band, levels = c("Freezing (<32°)", "Cold (32–49°)", "Mild (50–69°)", "Warm (70°+)", "Unknown"))
+      p <- ggplot(df, aes(hr, val, color = temp_band, group = temp_band, text = sprintf("<b>%s</b> %02d:00: %s (n=%s)", temp_band, hr, val, format(n, big.mark=",")))) +
+        geom_line(linewidth = 1) + geom_point(size = 2) +
+        labs(title = "RQ1: Hourly Performance by Temperature Band", x = "Clock Hour", y = names(metric_choices)[metric_choices == input$stat], color = NULL) + theme_minimal(11)
+      return(ggplotly(p, tooltip = "text") |> layout(margin = list(t = 50)))
+    }
+    if (mode == "monthly") {
+      m_sql <- switch(input$stat, "p50" = "ROUND(MEDIAN(delay_min),2)", "pax" = "ROUND(AVG(pax),2)", "ROUND(QUANTILE_CONT(delay_min,0.9),2)")
+      mo_df <- dbGetQuery(con, sprintf("%s
+        SELECT ym, ev_cat, COUNT(*) AS n, %s AS val
+        FROM filtered_r10 WHERE ym IS NOT NULL GROUP BY 1,2 HAVING COUNT(*) >= 1 ORDER BY 1
+      ", build_cte(include_ev_filter = FALSE), m_sql))
+      base_df <- mo_df |> filter(ev_cat == "No Event (Baseline)") |> select(ym, base_val = val)
+      lift_df <- mo_df |>
+        filter(ev_cat != "No Event (Baseline)") |>
+        inner_join(base_df, by = "ym") |>
+        mutate(lift = round(val - base_val, 2))
+      if (input$ev %in% c("Timberwolves", "Vikings", "Twins", "Concerts")) {
+        lift_df <- lift_df |> filter(ev_cat == input$ev)
+      }
+      if (nrow(lift_df) == 0) return(plotly_empty() |> layout(title = "No overlapping event & baseline months for this filter"))
+      lift_df <- lift_df |>
+        mutate(
+          ym_lbl = sprintf("%s\n(n=%s)", ym, format(n, big.mark = ",")),
+          low_n = n < 500
+        ) |>
+        arrange(ym)
+      lift_df$ym_lbl <- factor(lift_df$ym_lbl, levels = unique(lift_df$ym_lbl))
+      p <- ggplot(lift_df, aes(
+        ym_lbl, lift, fill = ev_cat, alpha = ifelse(low_n, 0.45, 0.9),
+        text = sprintf("<b>%s</b> (%s)<br>Lift vs. Baseline: %+.2f<br>Event Obs: %s%s",
+                       ym, ev_cat, lift, format(n, big.mark = ","), ifelse(low_n, " <i>(low sample &lt; 500)</i>", ""))
+      )) +
+        geom_hline(yintercept = 0, linetype = "dashed", color = "#666") +
+        geom_col(position = "dodge") +
+        scale_alpha_identity() +
+        scale_fill_manual(values = c("Timberwolves"="#0C2340","Vikings"="#4F2683","Twins"="#D31145","Concerts"="#E67E22","Event Window (Other)"="#2980B9"), name = NULL) +
+        labs(title = "RQ1: Monthly Event Lift Over Same-Month Baseline", subtitle = "Faded bars = n < 500 obs", x = "Month & Sample Size", y = "Lift", fill = NULL) +
+        theme_minimal(11) + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+      return(ggplotly(p, tooltip = "text") |> layout(margin = list(t = 50)))
+    }
+
+    df <- dbGetQuery(con, paste0(filtered_cte(), "
+      SELECT dir_label,
+        CASE WHEN ev_flag AND hr BETWEEN 16 AND 23 THEN 'Event Evening (4p–12a)'
+             WHEN snow > 0 OR temp_f <= 32 THEN 'Snow / Freezing'
+             WHEN rain > 0 THEN 'Rain / Precip' ELSE 'Clear / Dry Baseline' END AS regime,
+        COUNT(*) AS n, ROUND(QUANTILE_CONT(delay_min,0.1),2) AS q10, ROUND(QUANTILE_CONT(delay_min,0.25),2) AS q25,
+        ROUND(MEDIAN(delay_min),2) AS q50, ROUND(QUANTILE_CONT(delay_min,0.75),2) AS q75, ROUND(QUANTILE_CONT(delay_min,0.9),2) AS q90
+      FROM filtered_r10 GROUP BY 1, 2 HAVING COUNT(*) >= 10
+    "))
+    if (nrow(df) == 0) return(plotly_empty())
+    df$regime <- factor(df$regime, levels = c("Clear / Dry Baseline", "Rain / Precip", "Snow / Freezing", "Event Evening (4p–12a)"))
+    p <- ggplot(df, aes(y = regime, text = sprintf("<b>%s</b> (%s)<br>P10: %sm | IQR: %s–%sm | <b>P50: %sm</b> | P90: %sm (n=%s)", regime, dir_label, q10, q25, q75, q50, q90, format(n, big.mark=",")))) +
+      geom_vline(xintercept = 0, linetype = "dashed", color = "#666") +
+      geom_segment(aes(x = q10, xend = q90, yend = regime), color = "#555") +
+      geom_segment(aes(x = q25, xend = q75, yend = regime, color = regime), linewidth = 5) +
+      geom_point(aes(x = q50), size = 2.2) + facet_grid(dir_label ~ .) +
+      scale_color_manual(values = c("#4C78A8", "#54A24B", "#E45756", "#F58518"), guide = "none") +
+      labs(title = "RQ1: External Shocks vs. Baseline (P10–P90, IQR, Median)", x = "Delay (min)", y = NULL) + theme_minimal(11)
+    ggplotly(p, tooltip = "text") |> layout(margin = list(t = 50))
+  })
+
+  output$rq1_events <- renderPlotly({
+    m_sql <- switch(input$stat, "p50" = "ROUND(MEDIAN(delay_min),2)", "pax" = "ROUND(AVG(pax),2)", "ROUND(QUANTILE_CONT(delay_min,0.9),2)")
+    df <- dbGetQuery(con, sprintf("%s
+      SELECT hr, ev_cat, COUNT(*) AS n, %s AS val FROM filtered_r10 WHERE hr BETWEEN 5 AND 23 GROUP BY 1,2 HAVING COUNT(*)>=10 ORDER BY 1
+    ", filtered_cte(), m_sql))
+    if (nrow(df) == 0) return(plotly_empty())
+    p <- ggplot(df, aes(hr, val, color = ev_cat, group = ev_cat, text = sprintf("<b>%s</b><br>%02d:00: %s (n=%s)", ev_cat, hr, val, format(n, big.mark=",")))) +
+      geom_line(linewidth = 1) + geom_point(size = 2) +
+      scale_color_manual(values = c("No Event (Baseline)"="#7F8C8D","Timberwolves"="#0C2340","Vikings"="#4F2683","Twins"="#D31145","Concerts"="#E67E22","Event Window (Other)"="#2980B9")) +
+      labs(title = "Event Categories vs. Baseline by Hour", x = "Clock Hour", y = names(metric_choices)[metric_choices == input$stat], color = NULL) + theme_minimal(11)
+    ggplotly(p, tooltip = "text") |> layout(margin = list(t = 50))
+  })
+
+  output$rq2_step_gain <- renderPlotly({
+    sql <- paste0(
+      with_extra_cte(filtered_cte(), "
+        deltas AS (
+          SELECT dir, dir_label, stop_seq, stop, pax,
+            delay_min - LAG(delay_min) OVER (PARTITION BY trip_date, dir, pattern_id, trip_id ORDER BY stop_seq) AS step_d,
+            stop_seq - LAG(stop_seq) OVER (PARTITION BY trip_date, dir, pattern_id, trip_id ORDER BY stop_seq) AS seq_d
+          FROM filtered_r10
+        )
+      "),
+      "
+      SELECT dir, dir_label, stop_seq, ANY_VALUE(stop) AS stop, COUNT(*) AS n,
+        ROUND(MEDIAN(step_d),2) AS med_step, ROUND(AVG(pax),2) AS avg_pax
+      FROM deltas WHERE seq_d = 1 AND step_d IS NOT NULL GROUP BY 1,2,3 HAVING COUNT(*) >= 40 ORDER BY 1,3
+      "
+    )
+    df <- dbGetQuery(con, sql)
+    if (nrow(df) == 0) return(plotly_empty())
+
+    df <- df |>
+      mutate(
+        stop_clean = safe_txt(stop),
+        med_step = as.numeric(med_step),
+        avg_pax = as.numeric(avg_pax),
+        hover_lbl = sprintf(
+          "%s (#%s %s)<br>Step: %+.2fm | Pax: %.2f | n=%s",
+          stop_clean, stop_seq, dir_label, med_step, avg_pax, format(n, big.mark = ",")
+        )
+      )
+
+    p <- ggplot(df, aes(x = stop_seq, y = med_step, fill = dir_label, key = stop_seq, text = hover_lbl)) +
+      geom_hline(yintercept = 0, linetype = "dashed", color = "#666666") +
+      geom_col(position = "dodge") +
+      scale_fill_manual(values = c("Northbound"="#1F618D","Southbound"="#C0392B"), name = NULL) +
+      labs(title = "RQ2: Step Delay Gain (Click Stop for Hourly View)", x = "Stop Sequence", y = "Median Step Δ (min)") +
+      theme_minimal(11)
+    ggplotly(p, source = "step_gain", tooltip = "text") |> layout(margin = list(t = 50))
+  })
+
+  output$clicked_stop_detail_ui <- renderUI({
+    clk <- event_data("plotly_click", source = "step_gain")
+    if (is.null(clk) || is.null(clk$x)) return(NULL)
+    seq_val <- round(as.numeric(clk$x[1]))
+    hr_df <- dbGetQuery(con, sprintf("%s
+      SELECT hr, COUNT(*) AS n, ROUND(MEDIAN(delay_min),2) AS p50, ROUND(QUANTILE_CONT(delay_min,0.9),2) AS p90, ROUND(AVG(pax),2) AS pax
+      FROM filtered_r10 WHERE stop_seq = %d AND hr BETWEEN 5 AND 23 GROUP BY 1 HAVING COUNT(*) >= 5 ORDER BY 1
+    ", filtered_cte(), seq_val))
+    if (nrow(hr_df) == 0) return(NULL)
+    wellPanel(
+      style = "padding: 8px 12px; margin-top: 8px; background: #F8F9F9;",
+      HTML(sprintf("<b>Selected Stop Sequence #%d</b> — Hourly P90: %s min | Avg Pax: %s",
+                   seq_val, paste(sprintf("%02dh:%sm", hr_df$hr, hr_df$p90), collapse = " · "), round(mean(hr_df$pax), 2)))
+    )
+  })
+
+  output$rq2_heatmap <- renderPlotly({
+    m_sql <- switch(input$stat, "p50" = "ROUND(MEDIAN(delay_min), 2)", "pax" = "ROUND(AVG(pax), 2)", "ROUND(QUANTILE_CONT(delay_min, 0.9), 2)")
+    df <- dbGetQuery(con, sprintf("%s
+      SELECT dir_label || ' #' || LPAD(CAST(stop_seq AS VARCHAR), 2, '0') || ' ' || LEFT(COALESCE(stop, ''), 18) AS stop_lbl,
+        stop_seq, dir, hr, COUNT(*) AS n, %s AS val
+      FROM filtered_r10 WHERE hr BETWEEN 5 AND 23 GROUP BY 1, 2, 3, 4 HAVING COUNT(*) >= 5 ORDER BY dir, stop_seq, hr
+    ", filtered_cte(), m_sql))
+    if (nrow(df) == 0) return(plotly_empty())
+
+    if (input$stat == "pax") {
+      brks <- c(-Inf, 0.5, 1.5, 3.0, 5.0, Inf); cols <- c("#FAF5E4", "#AED6F1", "#5DADE2", "#2874A6", "#154360"); lbls <- c("<0.5", "0.5–1.5", "1.5–3", "3–5", "5+")
+    } else if (input$stat == "p50") {
+      brks <- c(-Inf, 0, 1.5, 3.0, 4.5, Inf); cols <- c("#27AE60", "#FAF5E4", "#F7DC6F", "#F39C12", "#922B21"); lbls <- c("<0m", "0–1.5m", "1.5–3m", "3–4.5m", "4.5m+")
+    } else {
+      brks <- c(-Inf, 0, 5, 10, 15, Inf); cols <- c("#27AE60", "#FAF5E4", "#F39C12", "#E67E22", "#922B21"); lbls <- c("<0m", "0–5m", "5–10m", "10–15m", "15m+")
+    }
+
+    df <- df |> mutate(stop_clean = safe_txt(stop_lbl), hover_lbl = sprintf("%s | %02d:00 | %s (%s) | n=%s", stop_clean, hr, val, cut(val, breaks = brks, labels = lbls, right = FALSE), n))
+    df$stop_lbl <- factor(df$stop_lbl, levels = unique(df$stop_lbl))
+    df$bucket <- factor(cut(df$val, breaks = brks, labels = lbls, right = FALSE), levels = lbls)
+    n_lvls <- nlevels(df$stop_lbl)
+    y_breaks <- if (n_lvls <= 35) levels(df$stop_lbl) else levels(df$stop_lbl)[seq(1, n_lvls, by = 3)]
+    plot_h <- max(500L, min(1100L, n_lvls * 8L))
+
+    p <- ggplot(df, aes(hr, stop_lbl, fill = bucket, text = hover_lbl)) +
+      geom_tile(color = "#EAECEE", linewidth = 0.1) +
+      scale_fill_manual(values = cols, drop = FALSE, name = NULL) +
+      scale_y_discrete(breaks = y_breaks) +
+      labs(title = "Stop × Hour Corridor Heatmap", x = "Clock Hour", y = NULL) +
+      theme_minimal(10) + theme(axis.text.y = element_text(size = 7, color = "#333333"), panel.grid = element_blank())
+    ggplotly(p, tooltip = "text", height = plot_h) |> layout(height = plot_h, margin = list(t = 50, l = 185, b = 60))
+  })
+
+  stop_metrics <- reactive({
+    dbGetQuery(con, paste0(filtered_cte(), "
+      SELECT dir, dir_label, stop_seq, ANY_VALUE(site_id) AS site_id, ANY_VALUE(stop) AS stop,
+        MEDIAN(lat) AS lat, MEDIAN(lng) AS lng,
+        COUNT(*) AS n, ROUND(MEDIAN(delay_min),2) AS p50, ROUND(QUANTILE_CONT(delay_min,0.9),2) AS p90,
+        ROUND(AVG(pax),2) AS pax, AVG(CASE WHEN ev_flag THEN 1.0 ELSE 0.0 END) AS ev_share
+      FROM filtered_r10 GROUP BY 1,2,3 HAVING COUNT(*) >= 15 ORDER BY 1,3
+    ")) |>
+      group_by(dir) |>
+      arrange(stop_seq, .by_group = TRUE) |>
+      mutate(
+        prev_stop = lag(stop),
+        next_stop = lead(stop),
+        prev_ft_raw = sqrt(((lat - lag(lat)) * 364000)^2 + ((lng - lag(lng)) * 257000)^2),
+        next_ft_raw = sqrt(((lead(lat) - lat) * 364000)^2 + ((lead(lng) - lng) * 257000)^2),
+        prev_ft = ifelse(!is.na(prev_ft_raw) & prev_ft_raw > 150 & coalesce(prev_stop, "") != coalesce(stop, ""), prev_ft_raw, NA_real_),
+        next_ft = ifelse(!is.na(next_ft_raw) & next_ft_raw > 150 & coalesce(next_stop, "") != coalesce(stop, ""), next_ft_raw, NA_real_),
+        min_spacing_ft = ifelse(
+          is.finite(pmin(prev_ft, next_ft, na.rm = TRUE)),
+          round(pmin(prev_ft, next_ft, na.rm = TRUE)),
+          NA_real_
+        ),
+        nearest_neighbor = case_when(
+          is.na(min_spacing_ft) ~ NA_character_,
+          !is.na(prev_ft) & (is.na(next_ft) | prev_ft <= next_ft) ~ prev_stop,
+          TRUE ~ next_stop
+        )
+      ) |>
+      ungroup() |>
+      mutate(
+        lever = case_when(
+          ev_share >= 0.20 & p90 >= 8.0 & grepl("Nicollet|Leamington|2nd Ave|Convention|Washington|Hennepin", stop %||% "", ignore.case = TRUE) ~ "Event-Day Service / Buffer",
+          pax < 1.0 & !is.na(min_spacing_ft) & min_spacing_ft >= 150 & min_spacing_ft <= 800 & p90 >= 6.0 ~ sprintf("Consolidate into %s (%s, %dft)", substr(safe_txt(nearest_neighbor %||% "adjacent"), 1, 18), dir_label, min_spacing_ft),
+          pax >= 1.0 & pax < 2.5 & p90 >= 8.0 ~ "Signal Priority / TSP",
+          p50 >= 3.5 ~ "Schedule Runtime / Layover",
+          TRUE ~ "Monitor / Targeted Tuning"
+        ),
+        lever_bucket = classify_lever_bucket(lever)
+      )
+  })
+
+  output$rq3_levers <- renderPlotly({
+    df <- stop_metrics() |>
+      filter(is.finite(p90)) |>
+      arrange(desc(p90), desc(p50)) |>
+      slice_head(n = 15) |>
+      mutate(
+        lbl = sprintf("%s | %s (#%s)", safe_txt(dir_label), substr(compact_stop_tag(stop), 1, 14), stop_seq),
+        hover_txt = sprintf(
+          "<b>%s</b><br>Lever: %s<br>P90: %.2fm | P50: %.2fm | Pax: %.2f",
+          safe_txt(lbl), safe_txt(lever), p90, p50, pax
+        )
+      )
+    if (nrow(df) == 0) return(plotly_empty())
+
+    plot_ly(
+      data = df,
+      x = ~p90,
+      y = ~factor(lbl, levels = rev(lbl)),
+      type = "bar",
+      orientation = "h",
+      color = ~lever_bucket,
+      colors = lever_colors,
+      text = ~hover_txt,
+      hoverinfo = "text"
+    ) |>
+      layout(
+        title = list(text = "RQ3: Top Stops by P90 & Lever"),
+        xaxis = list(title = "P90 Tail Delay (min)"),
+        yaxis = list(title = ""),
+        margin = list(t = 50, l = 165, b = 50)
+      )
+  })
+
+  output$rq3_map <- renderLeaflet({
+    st <- stop_metrics() |> filter(is.finite(lat), is.finite(lng))
+    if (nrow(st) == 0) {
+      return(leaflet() |> addTiles() |> addProviderTiles(providers$CartoDB.Positron) |> setView(-93.265, 44.985, 11))
+    }
+
+    st$val <- switch(input$stat, "p50" = st$p50, "pax" = st$pax, st$p90)
+    rng <- range(st$val, na.rm = TRUE)
+    if (!all(is.finite(rng))) rng <- c(0, 1)
+
+    metric_pal <- colorNumeric("YlOrRd", domain = rng)
+    lever_pal  <- colorFactor(palette = unname(lever_colors), domain = names(lever_colors))
+
+    use_lever_fill <- identical(input$map_color_mode, "lever")
+    fill_cols <- if (use_lever_fill) lever_pal(st$lever_bucket) else metric_pal(st$val)
+    ring_cols <- if (use_lever_fill) "#222222" else lever_pal(st$lever_bucket)
+
+    spacing_txt <- ifelse(
+      is.na(st$min_spacing_ft),
+      "N/A",
+      sprintf("%s ft", format(as.integer(st$min_spacing_ft), big.mark = ","))
+    )
+
+    popup_html <- sprintf(
+      "<div style='font-size:12px;line-height:1.4;'>
+        <b>%s</b> (%s #%s)<br/>
+        <b>Lever:</b> %s<br/>
+        <b>Same-Dir Spacing:</b> %s<br/>
+        <b>P50:</b> %sm | <b>P90:</b> %sm | <b>Avg Pax:</b> %s (n=%s)
+      </div>",
+      safe_txt(st$stop), safe_txt(st$dir_label), st$stop_seq, safe_txt(st$lever),
+      spacing_txt, st$p50, st$p90, st$pax, format(as.integer(st$n), big.mark = ",")
+    )
+
+    m <- leaflet(st) |>
+      addTiles() |>
+      addProviderTiles(providers$CartoDB.Positron) |>
+      addCircleMarkers(
+        ~lng, ~lat,
+        radius = ~pmin(14, pmax(5.5, sqrt(pmax(0, pax)) * 3.2)),
+        fillColor = fill_cols,
+        color = ring_cols,
+        weight = 2.5,
+        fillOpacity = 0.9,
+        label = ~sprintf("%s (#%s) — %s", safe_txt(stop), stop_seq, safe_txt(lever_bucket)),
+        popup = popup_html
+      )
+
+    if (use_lever_fill) {
+      m <- m |> addLegend("bottomright", pal = lever_pal, values = ~lever_bucket, title = "Planning Lever")
+    } else {
+      m <- m |>
+        addLegend("bottomright", pal = metric_pal, values = ~val, title = names(metric_choices)[metric_choices == input$stat]) |>
+        addLegend("topright", pal = lever_pal, values = ~lever_bucket, title = "Lever Ring")
+    }
+    m
+  })
+
+  top_levers_tbl <- reactive({
+    stop_metrics() |>
+      arrange(desc(p90)) |>
+      slice_head(n = 15) |>
+      transmute(
+        Direction = dir_label,
+        Seq = as.integer(stop_seq),
+        Stop = stop,
+        `Same-Dir Spacing (ft)` = as.integer(min_spacing_ft),
+        `P50 (m)` = p50,
+        `P90 (m)` = p90,
+        `Avg Pax` = pax,
+        `Suggested Lever` = lever,
+        Obs = as.integer(n)
+      )
+  })
+
+  output$rq3_lever_counts_ui <- renderUI({
+    tbl <- top_levers_tbl()
+    if (nrow(tbl) == 0) return(NULL)
+    cnts <- count(mutate(tbl, Bucket = classify_lever_bucket(`Suggested Lever`)), Bucket)
+    badges <- paste0(
+      "<span style='background:#EAEDED;padding:3px 8px;border-radius:4px;font-size:12px;'>",
+      "<b>", cnts$Bucket, ":</b> ", cnts$n, "</span>"
+    )
+    HTML(sprintf("<div style='display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;'>%s</div>", paste(badges, collapse = "")))
+  })
+
+  output$rq3_lever_table <- renderTable(top_levers_tbl(), striped = TRUE, hover = TRUE, spacing = "xs")
+
+  output$download_levers_csv <- downloadHandler(
+    filename = function() sprintf("route10_planning_levers_%s.csv", Sys.Date()),
+    content = function(file) write.csv(top_levers_tbl(), file, row.names = FALSE)
+  )
+
+  output$rq4_hourly <- renderPlotly({
+    m_sql <- switch(input$stat, "p50" = "ROUND(MEDIAN(delay_min),2)", "pax" = "ROUND(AVG(pax),2)", "ROUND(QUANTILE_CONT(delay_min,0.9),2)")
+    df <- dbGetQuery(con, sprintf("%s
+      SELECT hr, dir_label, COUNT(*) AS n, %s AS val FROM filtered_r10 WHERE hr BETWEEN 5 AND 23 GROUP BY 1,2 HAVING COUNT(*)>=10 ORDER BY 1
+    ", filtered_cte(), m_sql))
+    if (nrow(df) == 0) return(plotly_empty())
+
+    if ((input$rq4_mode %||% "curves") == "spread") {
+      nb <- df |> filter(dir_label == "Northbound") |> select(hr, nb_val = val)
+      sb <- df |> filter(dir_label == "Southbound") |> select(hr, sb_val = val)
+      sp <- inner_join(nb, sb, by = "hr") |> mutate(diff = round(nb_val - sb_val, 2), side = ifelse(diff >= 0, "NB Higher (+)", "SB Higher (-)"))
+      if (nrow(sp) == 0) return(plotly_empty() |> layout(title = "Select 'Both Directions' for NB − SB hourly spread"))
+      p <- ggplot(sp, aes(hr, diff, fill = side, text = sprintf("%02d:00 | NB - SB: %+.2f", hr, diff))) +
+        geom_hline(yintercept = 0, linetype = "dashed", color = "#666") + geom_col() +
+        scale_fill_manual(values = c("NB Higher (+)"="#1F618D","SB Higher (-)"="#C0392B"), name = NULL) +
+        labs(title = "Hourly Directional Spread (NB − SB)", x = "Clock Hour", y = "NB − SB") + theme_minimal(11)
+      return(ggplotly(p, tooltip = "text") |> layout(margin = list(t = 50)))
+    }
+
+    p <- ggplot(df, aes(hr, val, color = dir_label, group = dir_label, text = sprintf("%s %02d:00: %s (n=%s)", dir_label, hr, val, n))) +
+      geom_line(linewidth = 1.05) + geom_point(size = 2.2) +
+      scale_color_manual(values = c("Northbound"="#1F618D","Southbound"="#C0392B"), name = NULL) +
+      labs(title = "Northbound vs. Southbound by Hour", x = "Clock Hour", y = names(metric_choices)[metric_choices == input$stat]) + theme_minimal(11)
+    ggplotly(p, tooltip = "text") |> layout(margin = list(t = 50))
+  })
+
+  output$rq4_paired <- renderPlotly({
+    st <- stop_metrics() |> filter(is.finite(lat), is.finite(lng))
+    nb <- st |> filter(dir == "N"); sb <- st |> filter(dir == "S")
+    if (nrow(nb) == 0 || nrow(sb) == 0) return(plotly_empty() |> layout(title = "Select 'Both Directions' for NB − SB stop comparison"))
+
+    grid <- expand.grid(i = seq_len(nrow(nb)), j = seq_len(nrow(sb)), KEEP.OUT.ATTRS = FALSE)
+    grid$d <- sqrt((nb$lat[grid$i] - sb$lat[grid$j])^2 + (nb$lng[grid$i] - sb$lng[grid$j])^2)
+    grid <- grid |> filter(d <= 0.005) |> arrange(d)
+
+    used_i <- integer(0); used_j <- integer(0); pairs <- list()
+    for (r in seq_len(nrow(grid))) {
+      ii <- grid$i[r]; jj <- grid$j[r]
+      if (ii %in% used_i || jj %in% used_j) next
+      used_i <- c(used_i, ii); used_j <- c(used_j, jj)
+      nb_v <- switch(input$stat, "p50" = nb$p50[ii], "pax" = nb$pax[ii], nb$p90[ii])
+      sb_v <- switch(input$stat, "p50" = sb$p50[jj], "pax" = sb$pax[jj], sb$p90[jj])
+      diff_val <- round(nb_v - sb_v, 2)
+      pairs[[length(pairs) + 1L]] <- tibble(
+        seq_n = nb$stop_seq[ii],
+        short_lbl = sprintf("#%s %s - #%s", nb$stop_seq[ii], compact_stop_tag(nb$stop[ii]), sb$stop_seq[jj]),
+        hover_txt = sprintf("NB #%s (%s) vs SB #%s (%s)<br>NB - SB: %+.2f",
+                            nb$stop_seq[ii], safe_txt(nb$stop[ii]), sb$stop_seq[jj], safe_txt(sb$stop[jj]), diff_val),
+        diff = diff_val,
+        side = ifelse(diff_val >= 0, "NB Higher (+)", "SB Higher (-)")
+      )
+    }
+    if (length(pairs) == 0) return(plotly_empty() |> layout(title = "No spatially paired NB/SB stops within threshold"))
+
+    df <- bind_rows(pairs)
+    if (!identical(input$rq4_pair_scope, "all")) {
+      df <- df |> arrange(desc(abs(diff))) |> slice_head(n = 25)
+    }
+    df <- df |> arrange(seq_n) |> mutate(short_lbl = factor(short_lbl, levels = rev(short_lbl)))
+    plot_h <- max(480L, min(1150L, nrow(df) * 20L))
+
+    p <- ggplot(df, aes(short_lbl, diff, fill = side, text = hover_txt)) +
+      geom_hline(yintercept = 0, linetype = "dashed", color = "#666") +
+      geom_col() + coord_flip() +
+      scale_fill_manual(values = c("NB Higher (+)"="#1F618D","SB Higher (-)"="#C0392B"), name = NULL) +
+      labs(title = "Spatially Paired Stop Spread (NB − SB)", x = NULL, y = "Difference") +
+      theme_minimal(10) + theme(axis.text.y = element_text(size = 8))
+    ggplotly(p, tooltip = "text", height = plot_h) |> layout(height = plot_h, margin = list(t = 50, l = 165, b = 55))
+  })
+}
+
+shinyApp(ui, server)
+```
+
