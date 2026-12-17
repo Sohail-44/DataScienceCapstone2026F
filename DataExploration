@@ -1,10 +1,5 @@
----
-title: "Exploration"
-output: html_document
-date: "2026-12-11"
----
-
 ```{r}
+
 library(arrow)
 library(dplyr)
 library(DBI)
@@ -13,21 +8,37 @@ library(readr)
 library(lubridate)
 library(tidyr)
 library(ggplot2)
+gdrive_id <- Sys.getenv("ROUTE10_PARQUET_DRIVE_ID", unset = "1FJLqoFUe_rMqRqiD6SLc267wbs0RDatP")
+local_override <- Sys.getenv("ROUTE10_PARQUET_PATH", unset = "")
+
+apc_path <- if (nzchar(local_override) && file.exists(local_override)) {
+  local_override
+} else {
+  dl_path <- file.path(tempdir(), "route_10_apc_enriched.parquet")
+  if (!file.exists(dl_path)) {
+    googledrive::drive_deauth()
+    googledrive::drive_download(googledrive::as_id(gdrive_id), path = dl_path, overwrite = TRUE)
+  }
+  dl_path
+}
 ```
 
-```{r enrich-events}
-find_file <- function(fname) {
-  dl_path <- file.path("/Users/dooleykim/Downloads", fname)
-  if (file.exists(dl_path)) return(dl_path)
-  if (file.exists(fname)) return(normalizePath(fname))
-  hits <- list.files("/Users/dooleykim", pattern = paste0("^", fname, "$"), recursive = TRUE, full.names = TRUE)
-  if (length(hits) == 0) stop("Could not find ", fname, " under /Users/dooleykim")
+```{r}
+# Match sports and concert time windows to stop timestamps and overwrite the enriched APC parquet in Drive.
+find_clean_file <- function(fname) {
+  candidates <- path.expand(c(
+    file.path(gdrive_clean, fname),
+    file.path("~/Downloads", fname)
+  ))
+  found <- candidates[file.exists(candidates)]
+  if (length(found) > 0) return(found[1])
+  hits <- list.files(gdrive_clean, pattern = paste0("^", fname, "$"), recursive = TRUE, full.names = TRUE)
+  if (length(hits) == 0) stop("Could not find ", fname, " in Drive or ~/Downloads")
   hits[1]
 }
 
-apc_path      <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
-sports_path   <- find_file("sports_schedule.csv")
-concerts_path <- find_file("concerts_2026.csv")
+sports_path   <- find_clean_file("sports_schedule.csv")
+concerts_path <- find_clean_file("concerts_2026.csv")
 
 apc <- read_parquet(apc_path) |>
   mutate(
@@ -136,14 +147,12 @@ write_parquet(route_10_rebuilt, apc_path)
 ```
 
 ```{r}
-# CSV / Parquet Loading & Quick Check by Event Window
-ds <- open_dataset("/Users/dooleykim/Downloads/route_10_apc_enriched.parquet")
+# Compute stop counts and mean/median delay inside and outside event windows.
+ds <- open_dataset(apc_path)
 
-clean_ds <- ds |>
+ds |>
   mutate(delay_min = -adherence / 60) |>
-  filter(!is.na(delay_min), delay_min >= -15, delay_min <= 60)
-
-clean_ds |>
+  filter(!is.na(delay_min), delay_min >= -15, delay_min <= 60) |>
   group_by(is_event_window) |>
   summarise(
     stops = n(),
@@ -152,40 +161,33 @@ clean_ds |>
   ) |>
   collect()
 ```
-
 ```{r}
+# Run a column summary and count stops by direction, service type, and event window in DuckDB.
 con <- dbConnect(duckdb())
-
-summary_table <- dbGetQuery(
-  con,
-  "SUMMARIZE SELECT * FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')"
-)
-
+summary_table <- dbGetQuery(con, sprintf("SUMMARIZE SELECT * FROM read_parquet('%s')", apc_path))
 View(summary_table)
 
-# Stop count grouped by direction, service schedule, and event window
-dbGetQuery(con, "
+dbGetQuery(con, sprintf("
   SELECT dir, srv, is_event_window, COUNT(*) AS n_stops
-  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+  FROM read_parquet('%s')
   GROUP BY dir, srv, is_event_window
   ORDER BY n_stops DESC
-")
+", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
 ```
-
 ```{r}
-# Block and run summary
+# Summarize trip counts, run counts, and driver handoffs per block-day.
 con <- dbConnect(duckdb())
 
-dbGetQuery(con, "
+dbGetQuery(con, sprintf("
   WITH block_summary AS (
     SELECT
       date,
       block,
       COUNT(DISTINCT trip) AS n_trips,
       COUNT(DISTINCT run)  AS n_runs
-    FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+    FROM read_parquet('%s')
     WHERE block IS NOT NULL
     GROUP BY date, block
   )
@@ -198,16 +200,15 @@ dbGetQuery(con, "
     MAX(n_runs)                     AS max_runs_per_block,
     ROUND(100.0 * COUNT(*) FILTER (WHERE n_runs > 1) / COUNT(*), 1) AS pct_blocks_with_driver_handoff
   FROM block_summary
-")
+", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
 ```
-
 ```{r}
-# Delays in relation to weather
+# Summarize delay metrics by snow, rain/precipitation, and dry weather, and plot median delay.
 con <- dbConnect(duckdb())
 
-wx_delay <- dbGetQuery(con, "
+wx_delay <- dbGetQuery(con, sprintf("
   SELECT
     CASE
       WHEN snowfall > 0      THEN 'Snow'
@@ -220,11 +221,11 @@ wx_delay <- dbGetQuery(con, "
     ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2)  AS p90_late_min,
     ROUND(AVG(temperature_2m), 1)                     AS avg_temp_f,
     ROUND(AVG(wind_speed_10m), 1)                   AS avg_wind_mph
-  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+  FROM read_parquet('%s')
   WHERE adherence IS NOT NULL
   GROUP BY 1
   ORDER BY median_late_min DESC
-")
+", apc_path))
 
 print(wx_delay)
 
@@ -242,12 +243,12 @@ ggplot(wx_delay, aes(x = reorder(weather_type, median_late_min), y = median_late
 
 dbDisconnect(con, shutdown = TRUE)
 ```
-
 ```{r}
-# Readable Open-Meteo weather codes
+# Save a parquet file with text descriptions for WMO weather codes and print delay stats by code.
 con <- dbConnect(duckdb())
+readable_wx_path <- file.path(gdrive_clean, "route_10_apc_readable_weather.parquet")
 
-dbExecute(con, "
+dbExecute(con, sprintf("
   COPY (
     SELECT
       *,
@@ -282,12 +283,12 @@ dbExecute(con, "
         WHEN 99 THEN 'Thunderstorm with heavy hail'
         ELSE COALESCE(CAST(weather_code AS VARCHAR), 'Unknown')
       END AS weather_desc
-    FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
-  ) TO '/Users/dooleykim/Downloads/route_10_apc_readable_weather.parquet'
+    FROM read_parquet('%s')
+  ) TO '%s'
   (FORMAT PARQUET, COMPRESSION ZSTD);
-")
+", apc_path, readable_wx_path))
 
-dbGetQuery(con, "
+dbGetQuery(con, sprintf("
   SELECT
     weather_code,
     weather_desc,
@@ -295,67 +296,20 @@ dbGetQuery(con, "
     ROUND(MEDIAN(-adherence / 60.0), 2)              AS median_late_min,
     ROUND(AVG(-adherence / 60.0), 2)                 AS mean_late_min,
     ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2) AS p90_late_min
-  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_readable_weather.parquet')
+  FROM read_parquet('%s')
   WHERE adherence IS NOT NULL
   GROUP BY weather_code, weather_desc
   ORDER BY n_stops DESC
-")
+", readable_wx_path))
 
 dbDisconnect(con, shutdown = TRUE)
 ```
-
 ```{r}
-# Data quality checks
+# Add a Weekday/Weekend column to a Drive parquet copy and print delay quantiles.
 con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
+daytype_path <- file.path(gdrive_clean, "route_10_apc_enriched_daytype.parquet")
 
-daily_counts <- dbGetQuery(con, sprintf("
-  SELECT
-    date,
-    srv,
-    COUNT(*) AS n_stops,
-    COUNT(DISTINCT trip) AS n_trips,
-    COUNT(adherence) AS n_with_adherence,
-    ROUND(100.0 * COUNT(adherence) / COUNT(*), 1) AS pct_adherence
-  FROM read_parquet('%s')
-  GROUP BY date, srv
-  ORDER BY date, srv
-", p))
-
-apc_sanity <- dbGetQuery(con, sprintf("
-  SELECT
-    COUNT(*) AS total_rows,
-    COUNT(*) FILTER (WHERE board < 0 OR alight < 0 OR departure_load < 0) AS neg_counts,
-    COUNT(*) FILTER (WHERE departure_load > 100) AS high_load_gt100,
-    COUNT(*) FILTER (WHERE lat_deg IS NULL OR lng_deg IS NULL) AS missing_coords,
-    COUNT(*) FILTER (WHERE adherence IS NULL) AS missing_adherence
-  FROM read_parquet('%s')
-", p))
-
-seq_check <- dbGetQuery(con, sprintf("
-  WITH ordered AS (
-    SELECT
-      date, trip, stop_seq,
-      LAG(stop_seq) OVER (PARTITION BY date, trip ORDER BY block_stop_order) AS prev_seq
-    FROM read_parquet('%s')
-  )
-  SELECT
-    COUNT(*) FILTER (WHERE prev_seq IS NOT NULL AND stop_seq <= prev_seq) AS out_of_order_stops
-  FROM ordered
-", p))
-
-print(head(daily_counts, 10))
-print(apc_sanity)
-print(seq_check)
-
-dbDisconnect(con, shutdown = TRUE)
-```
-
-```{r}
-# Weekday vs. Weekend parquet & delay summary
-con <- dbConnect(duckdb())
-
-dbExecute(con, "
+dbExecute(con, sprintf("
   COPY (
     SELECT
       *,
@@ -363,76 +317,29 @@ dbExecute(con, "
         WHEN EXTRACT(DOW FROM date) IN (0, 6) THEN 'Weekend'
         ELSE 'Weekday'
       END AS day_type
-    FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
-  ) TO '/Users/dooleykim/Downloads/route_10_apc_enriched_daytype.parquet'
+    FROM read_parquet('%s')
+  ) TO '%s'
   (FORMAT PARQUET, COMPRESSION ZSTD);
-")
+", apc_path, daytype_path))
 
-dbGetQuery(con, "
+dbGetQuery(con, sprintf("
   SELECT
     day_type,
     COUNT(*)                                          AS n_stops,
     ROUND(MEDIAN(-adherence / 60.0), 2)               AS median_late_min,
     ROUND(AVG(-adherence / 60.0), 2)                  AS mean_late_min,
     ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2)  AS p90_late_min
-  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched_daytype.parquet')
+  FROM read_parquet('%s')
   WHERE adherence IS NOT NULL
   GROUP BY day_type
   ORDER BY day_type
-")
+", daytype_path))
 
 dbDisconnect(con, shutdown = TRUE)
 ```
-
-```{r plot-daytype-delay}
-con <- dbConnect(duckdb())
-
-daytype_stats <- dbGetQuery(con, "
-  SELECT
-    day_type,
-    ROUND(MEDIAN(-adherence / 60.0), 2)              AS median_late_min,
-    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2) AS p90_late_min
-  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched_daytype.parquet')
-  WHERE adherence IS NOT NULL
-  GROUP BY day_type
-")
-
-dbDisconnect(con, shutdown = TRUE)
-
-daytype_long <- daytype_stats |>
-  pivot_longer(
-    cols = c(median_late_min, p90_late_min),
-    names_to = "metric",
-    values_to = "minutes"
-  ) |>
-  mutate(
-    metric = recode(
-      metric,
-      median_late_min = "Median (50th pct)",
-      p90_late_min = "Tail / P90 (90th pct)"
-    )
-  )
-
-ggplot(daytype_long, aes(x = day_type, y = minutes, fill = metric)) +
-  geom_col(position = position_dodge(width = 0.65), width = 0.55) +
-  geom_text(
-    aes(label = paste0(minutes, "m")),
-    position = position_dodge(width = 0.65),
-    vjust = -0.35,
-    size = 3.5
-  ) +
-  labs(
-    title = "Route 10 Delay: Weekday vs. Weekend",
-    subtitle = "Positive values indicate running behind schedule",
-    x = NULL,
-    y = "Delay (Minutes)",
-    fill = NULL
-  ) +
-  theme_minimal(base_size = 12)
-```
-
-```{r plot-event-window}
-event_df <- open_dataset("/Users/dooleykim/Downloads/route_10_apc_enriched.parquet") |>
+```{r}
+# Plot delay boxplots and means inside vs. outside event windows.
+event_df <- open_dataset(apc_path) |>
   mutate(delay_min = -adherence / 60) |>
   filter(!is.na(delay_min), delay_min >= -15, delay_min <= 60, !is.na(is_event_window)) |>
   select(is_event_window, delay_min) |>
@@ -451,17 +358,17 @@ ggplot(event_df, aes(x = is_event_window, y = delay_min, fill = is_event_window)
   ) +
   theme_minimal(base_size = 12)
 ```
-
-```{r plot-load-profile}
+```{r}
+# Plot average passenger departure load across stop sequence by direction.
 con <- dbConnect(duckdb())
 
-load_profile <- dbGetQuery(con, "
+load_profile <- dbGetQuery(con, sprintf("
   SELECT
     dir,
     stop_seq,
     ROUND(AVG(departure_load), 1) AS avg_load,
     COUNT(*) AS n_obs
-  FROM read_parquet('/Users/dooleykim/Downloads/route_10_apc_enriched.parquet')
+  FROM read_parquet('%s')
   WHERE departure_load IS NOT NULL
     AND departure_load >= 0
     AND departure_load <= 100
@@ -469,7 +376,7 @@ load_profile <- dbGetQuery(con, "
   GROUP BY dir, stop_seq
   HAVING COUNT(*) >= 30
   ORDER BY dir, stop_seq
-")
+", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
 
@@ -485,9 +392,9 @@ ggplot(load_profile, aes(x = stop_seq, y = avg_load, color = dir)) +
   theme_minimal(base_size = 12)
 ```
 
-```{r plot-active-event-types}
+```{r}
+# Compare median and P90 delay across raw active_event_types labels and baseline.
 con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
 
 event_type_stats <- dbGetQuery(con, sprintf("
   SELECT
@@ -504,10 +411,9 @@ event_type_stats <- dbGetQuery(con, sprintf("
   GROUP BY 1
   HAVING COUNT(*) >= 30
   ORDER BY median_late_min DESC
-", p))
+", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
-
 print(event_type_stats)
 
 event_type_long <- event_type_stats |>
@@ -543,10 +449,9 @@ ggplot(event_type_long, aes(x = reorder(event_group, minutes), y = minutes, fill
   ) +
   theme_minimal(base_size = 12)
 ```
-
-```{r plot-hourly-delay}
+```{r}
+# Plot median delay across clock hours comparing event windows vs. non-event baseline.
 con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
 
 hourly_delay <- dbGetQuery(con, sprintf("
   WITH parsed AS (
@@ -584,7 +489,7 @@ hourly_delay <- dbGetQuery(con, sprintf("
   GROUP BY 1, 2
   HAVING COUNT(*) >= 100
   ORDER BY hour_of_day
-", p)) |>
+", apc_path)) |>
   complete(hour_of_day = 0:23, window_status)
 
 dbDisconnect(con, shutdown = TRUE)
@@ -603,15 +508,9 @@ ggplot(hourly_delay, aes(x = hour_of_day, y = median_late_min, color = window_st
   ) +
   theme_minimal(base_size = 12)
 ```
-```{r fix-duckdb-lambda}
-library(DBI)
-library(duckdb)
-library(dplyr)
-library(tidyr)
-library(ggplot2)
-
+```{r}
+# Standardize comma-separated event tags into sorted combinations and summarize delay quantiles.
 con <- dbConnect(duckdb())
-apc_path <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
 
 combo_stats <- dbGetQuery(con, sprintf("
   WITH base AS (
@@ -663,7 +562,6 @@ combo_stats <- dbGetQuery(con, sprintf("
 ", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
-
 print(combo_stats)
 
 combo_long <- combo_stats |>
@@ -684,71 +582,10 @@ ggplot(combo_long, aes(x = reorder(event_combo, minutes), y = minutes, fill = me
   ) +
   theme_minimal(base_size = 12)
 ```
-
-```{r tail-by-dir-and-weather}
-library(DBI)
-library(duckdb)
-library(ggplot2)
-
+```{r}
+# List weather-by-event quantiles and break down snowy event dates.
 con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
 
-tail_wx_ev <- dbGetQuery(con, sprintf("
-  WITH norm AS (
-    SELECT
-      CASE
-        WHEN snowfall > 0      THEN 'Snow'
-        WHEN precipitation > 0 THEN 'Rain / Precip'
-        ELSE 'Dry / Clear'
-      END AS wx_group,
-      COALESCE(is_event_window, FALSE) AS is_ev,
-      -adherence / 60.0 AS delay_min
-    FROM read_parquet('%s')
-    WHERE adherence IS NOT NULL
-      AND (-adherence / 60.0) BETWEEN -15 AND 60
-  )
-  SELECT
-    wx_group,
-    CASE WHEN is_ev THEN 'Event Window' ELSE 'No Event' END AS window_status,
-    COUNT(*)                                          AS n_stops,
-    ROUND(MEDIAN(delay_min), 2)                       AS p50_min,
-    ROUND(QUANTILE_CONT(delay_min, 0.90), 2)          AS p90_min,
-    ROUND(QUANTILE_CONT(delay_min, 0.95), 2)          AS p95_min
-  FROM norm
-  GROUP BY 1, 2
-  HAVING COUNT(*) >= 100
-  ORDER BY p90_min DESC
-", p))
-
-print(tail_wx_ev)
-
-ggplot(tail_wx_ev, aes(x = wx_group, y = p90_min, fill = window_status)) +
-  geom_col(position = position_dodge(width = 0.65), width = 0.55) +
-  geom_text(
-    aes(label = paste0(p90_min, "m")),
-    position = position_dodge(width = 0.65),
-    vjust = -0.35,
-    size = 3.3
-  ) +
-  labs(
-    title = "P90 Tail Delay by Weather and Event Window",
-    subtitle = "90th percentile delay (minutes, + = late); groups with >= 100 stops",
-    x = NULL,
-    y = "P90 Delay (Minutes)",
-    fill = NULL
-  ) +
-  theme_minimal(base_size = 12)
-
-dbDisconnect(con, shutdown = TRUE)
-```
-```{r inspect-snow-event-tail}
-library(DBI)
-library(duckdb)
-
-con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
-
-# 1. Counts and quantiles across Weather x Event Window
 dbGetQuery(con, sprintf("
   WITH norm AS (
     SELECT
@@ -773,9 +610,8 @@ dbGetQuery(con, sprintf("
   FROM norm
   GROUP BY 1, 2
   ORDER BY wx_group, window_status
-", p))
+", apc_path))
 
-# 2. Which dates and events drive Snow + Event Window?
 dbGetQuery(con, sprintf("
   SELECT
     date,
@@ -792,83 +628,13 @@ dbGetQuery(con, sprintf("
     AND (-adherence / 60.0) BETWEEN -15 AND 60
   GROUP BY date, active_event_types, active_events
   ORDER BY n_stops DESC
-", p))
+", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
 ```
-```{r inspect-snowy-event-dates}
-library(DBI)
-library(duckdb)
-
+```{r}
+# Compute P50, P90, and P95 by event combination and plot them side by side.
 con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
-
-# 1. Rank those Snow + Event dates by P90, P95, and share of stops >= 15m late
-dbGetQuery(con, sprintf("
-  SELECT
-    date,
-    active_event_types,
-    active_venues,
-    COUNT(*)                                           AS n_stops,
-    ROUND(MEDIAN(-adherence / 60.0), 2)                AS p50_min,
-    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2)   AS p90_min,
-    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.95), 2)   AS p95_min,
-    ROUND(100.0 * COUNT(*) FILTER (WHERE -adherence / 60.0 >= 15) / COUNT(*), 1) AS pct_ge_15m,
-    ROUND(MAX(snowfall), 2)                            AS max_snowfall
-  FROM read_parquet('%s')
-  WHERE COALESCE(is_event_window, FALSE) = TRUE
-    AND snowfall > 0
-    AND adherence IS NOT NULL
-    AND (-adherence / 60.0) BETWEEN -15 AND 60
-  GROUP BY date, active_event_types, active_venues
-  ORDER BY p95_min DESC
-", p))
-
-# 2. See which direction (dir) and clock hour carry the Snow + Event tail
-dbGetQuery(con, sprintf("
-  WITH parsed AS (
-    SELECT
-      dir,
-      COALESCE(
-        NULLIF(TRIM(CAST(act_arrive AS VARCHAR)), ''),
-        NULLIF(TRIM(CAST(sched_time AS VARCHAR)), '')
-      ) AS time_str,
-      CAST(apc_ts AS TIMESTAMP) AS apc_timestamp,
-      -adherence / 60.0 AS delay_min
-    FROM read_parquet('%s')
-    WHERE COALESCE(is_event_window, FALSE) = TRUE
-      AND snowfall > 0
-      AND adherence IS NOT NULL
-      AND (-adherence / 60.0) BETWEEN -15 AND 60
-  )
-  SELECT
-    dir,
-    CASE
-      WHEN regexp_matches(time_str, '^[0-9]{1,2}:[0-9]{2}')
-        THEN CAST(split_part(time_str, ':', 1) AS INTEGER) %% 24
-      ELSE EXTRACT(HOUR FROM apc_timestamp)
-    END AS clock_hour,
-    COUNT(*)                                  AS n_stops,
-    ROUND(MEDIAN(delay_min), 2)               AS p50_min,
-    ROUND(QUANTILE_CONT(delay_min, 0.90), 2)  AS p90_min,
-    ROUND(QUANTILE_CONT(delay_min, 0.95), 2)  AS p95_min
-  FROM parsed
-  GROUP BY 1, 2
-  HAVING COUNT(*) >= 30
-  ORDER BY p90_min DESC
-", p))
-
-dbDisconnect(con, shutdown = TRUE)
-```
-```{r plot-p50-p90-p95-events}
-library(DBI)
-library(duckdb)
-library(dplyr)
-library(tidyr)
-library(ggplot2)
-
-con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
 
 tail_events <- dbGetQuery(con, sprintf("
   WITH base AS (
@@ -911,85 +677,13 @@ tail_events <- dbGetQuery(con, sprintf("
   GROUP BY event_combo
   HAVING COUNT(*) >= 100
   ORDER BY P90 DESC
-", p))
+", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
 
 tail_long <- tail_events |>
   pivot_longer(cols = c(P50, P90, P95), names_to = "percentile", values_to = "minutes") |>
   mutate(percentile = factor(percentile, levels = c("P50", "P90", "P95")))
-
-ggplot(tail_long, aes(x = reorder(event_combo, minutes), y = minutes, fill = percentile)) +
-  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
-  coord_flip() +
-  labs(
-    title = "Route 10 Delay Quantiles (P50, P90, P95) by Event Combination",
-    subtitle = "Filtered to [-15, 60] min; combinations with >= 100 stops",
-    x = NULL,
-    y = "Delay (Minutes, + = Late)",
-    fill = "Quantile"
-  ) +
-  theme_minimal(base_size = 12)
-```
-```{r inspect-p95-tail-by-dir}
-library(DBI)
-library(duckdb)
-
-con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
-
-dbGetQuery(con, sprintf("
-  WITH base AS (
-    SELECT
-      row_number() OVER () AS row_id,
-      dir,
-      -adherence / 60.0 AS delay_min,
-      COALESCE(is_event_window, FALSE) AS is_ev,
-      CAST(active_event_types AS VARCHAR) AS raw_types
-    FROM read_parquet('%s')
-    WHERE adherence IS NOT NULL
-      AND (-adherence / 60.0) BETWEEN -15 AND 60
-      AND dir IS NOT NULL
-  ),
-  split_tokens AS (
-    SELECT b.row_id, b.dir, b.delay_min, b.is_ev, TRIM(t.token) AS tok
-    FROM base b
-    LEFT JOIN UNNEST(string_split(COALESCE(b.raw_types, ''), ',')) AS t(token)
-      ON b.is_ev = TRUE
-  ),
-  canon AS (
-    SELECT
-      row_id,
-      MAX(dir) AS dir,
-      MAX(delay_min) AS delay_min,
-      CASE
-        WHEN MAX(CAST(is_ev AS INTEGER)) = 0 THEN 'No Event (Baseline)'
-        ELSE COALESCE(
-          NULLIF(string_agg(DISTINCT NULLIF(tok, ''), ', ' ORDER BY NULLIF(tok, '')), ''),
-          'Unlabeled Event'
-        )
-      END AS event_combo
-    FROM split_tokens
-    GROUP BY row_id
-  )
-  SELECT
-    event_combo,
-    dir,
-    COUNT(*)                                                                AS n_stops,
-    ROUND(MEDIAN(delay_min), 2)                                              AS p50_min,
-    ROUND(QUANTILE_CONT(delay_min, 0.90), 2)                                  AS p90_min,
-    ROUND(QUANTILE_CONT(delay_min, 0.95), 2)                                  AS p95_min,
-    ROUND(100.0 * COUNT(*) FILTER (WHERE delay_min >= 15) / COUNT(*), 1)      AS pct_ge_15m
-  FROM canon
-  GROUP BY event_combo, dir
-  HAVING COUNT(*) >= 50
-  ORDER BY p95_min DESC
-", p))
-
-dbDisconnect(con, shutdown = TRUE)
-```
-```{r plot-p50-p90-p95-clean}
-library(ggplot2)
 
 ggplot(tail_long, aes(x = reorder(event_combo, minutes), y = minutes, fill = percentile)) +
   geom_col(position = position_dodge(width = 0.75), width = 0.65) +
@@ -1008,14 +702,10 @@ ggplot(tail_long, aes(x = reorder(event_combo, minutes), y = minutes, fill = per
     plot.margin = margin(t = 10, r = 20, b = 10, l = 10)
   )
 ```
-```{r drill-down-severe-tail}
-library(DBI)
-library(duckdb)
-
+```{r}
+# Break down P50, P90, P95, and share of >=15m delays by event combination and direction.
 con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
 
-# 1. Inspect the remaining 10 rows (11-20) of the combo x dir table
 dbGetQuery(con, sprintf("
   WITH base AS (
     SELECT
@@ -1062,55 +752,13 @@ dbGetQuery(con, sprintf("
   GROUP BY event_combo, dir
   HAVING COUNT(*) >= 50
   ORDER BY p95_min DESC
-  OFFSET 10 LIMIT 10
-", p))
-
-# 2. Check dates and venues driving Twins, Vikings (N) delays >= 15m
-dbGetQuery(con, sprintf("
-  SELECT
-    date,
-    dir,
-    active_venues,
-    COUNT(*) AS n_stops,
-    COUNT(*) FILTER (WHERE -adherence / 60.0 >= 15) AS n_ge_15m,
-    ROUND(MEDIAN(-adherence / 60.0), 2) AS p50_min,
-    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2) AS p90_min,
-    ROUND(MAX(-adherence / 60.0), 2) AS max_min
-  FROM read_parquet('%s')
-  WHERE adherence IS NOT NULL
-    AND (-adherence / 60.0) BETWEEN -15 AND 60
-    AND COALESCE(is_event_window, FALSE) = TRUE
-    AND active_event_types LIKE '%%Twins%%'
-    AND active_event_types LIKE '%%Vikings%%'
-  GROUP BY date, dir, active_venues
-  ORDER BY n_ge_15m DESC
-", p))
-
-# 3. Top stops with delays >= 15m on event windows
-dbGetQuery(con, sprintf("
-  SELECT
-    stop,
-    dir,
-    COUNT(*) AS n_ge_15m,
-    ROUND(MEDIAN(-adherence / 60.0), 2) AS med_delay_ge_15m
-  FROM read_parquet('%s')
-  WHERE adherence IS NOT NULL
-    AND (-adherence / 60.0) BETWEEN 15 AND 60
-    AND COALESCE(is_event_window, FALSE) = TRUE
-  GROUP BY stop, dir
-  HAVING COUNT(*) >= 50
-  ORDER BY n_ge_15m DESC
-  LIMIT 15
-", p))
+", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
 ```
-```{r check-tail-trip-position-and-hour}
-library(DBI)
-library(duckdb)
-
+```{r}
+# Check severe (>=15m) event delays by direction, clock hour, and relative trip progress.
 con <- dbConnect(duckdb())
-p <- "/Users/dooleykim/Downloads/route_10_apc_enriched.parquet"
 
 dbGetQuery(con, sprintf("
   WITH parsed AS (
@@ -1157,40 +805,25 @@ dbGetQuery(con, sprintf("
   HAVING COUNT(*) >= 50
   ORDER BY n_ge_15m DESC
   LIMIT 20
-", p))
+", apc_path))
 
 dbDisconnect(con, shutdown = TRUE)
 ```
 
-```{r audit-vikings-schedule}
-library(dplyr)
-library(readr)
-library(lubridate)
-
-find_file <- function(fname) {
-  dl_path <- file.path("/Users/dooleykim/Downloads", fname)
-  if (file.exists(dl_path)) return(dl_path)
-  if (file.exists(fname)) return(normalizePath(fname))
-  hits <- list.files("/Users/dooleykim", pattern = paste0("^", fname, "$"), recursive = TRUE, full.names = TRUE)
-  if (length(hits) == 0) stop("Could not find ", fname, " under /Users/dooleykim")
-  hits[1]
-}
-
-sports_path <- find_file("sports_schedule.csv")
+```{r}
+# Print scheduled Vikings games with day of week, start hour, and venue from the schedule file.
+sports_path <- find_clean_file("sports_schedule.csv")
 message("Reading: ", sports_path)
 
-sports_chk <- read_csv(sports_path, show_col_types = FALSE) |>
+read_csv(sports_path, show_col_types = FALSE) |>
   mutate(
     start_dt = ymd_hms(game_start_ct, tz = "America/Chicago"),
     dow      = wday(start_dt, label = TRUE, abbr = FALSE),
     hr_ct    = hour(start_dt)
-  )
-
-sports_chk |>
+  ) |>
   filter(team == "Vikings") |>
   select(team, game_start_ct, dow, hr_ct, venue) |>
   print(n = Inf)
 ```
-
-
-
+#AI Statement
+# Gemini helped find some questions that we should explore, and witht he google drive routing.
