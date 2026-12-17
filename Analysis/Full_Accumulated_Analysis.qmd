@@ -1,5 +1,5 @@
 ---
-title: "Full Accumulated Analysis"
+title: "Full Accumulated Analysis of Sohail-- Exploration, Basic Viz and ML"
 author: "Sohail"
 format: 
   html:
@@ -9,7 +9,7 @@ format:
 
 ## Data Info ((Source : Official data obtained from Metro Transit's Route 10 Data Request)
 
-- *Units of Observation* :  Each row is one bus visiting one stop on one trip on one day. It shows when the bus was scheduled to be there, when it actually arrived and left, and how many passengers got on and off.
+- *Units of Observation* : (Stop Visits) Each row is one bus visiting one stop on one trip on one day. It shows when the bus was scheduled to be there, when it actually arrived and left, and how many passengers got on and off.
 
 - *Variables (Columns)*:
 
@@ -66,8 +66,6 @@ format:
     
     
 
-
-
 ## Basic Data Verification with Sample File
 
 ```{r}
@@ -78,31 +76,23 @@ library(tidymodels)
 library(dplyr)
 library(arrow)
 library(lubridate)
+library(scales)
+library(sandwich)
+library(lmtest)
+
+
 
 
 # Sample data -- To check verify claims of MT Data Readme File
-df <- read.csv("./SD-20261117A (Sample - Route 10 Stop-Level APC).csv")
+df <- read.csv("../Data/Raw/SD-20261117A (Sample - Route 10 Stop-Level APC).csv")
 view(df)
 ```
-Results: 
+Results:The Sample data looks like its only for For April 20th 2026 showing, each row showing all the columns listed above. 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-## Full Data Explore
+## Data Exploration and cleaning 
 ```{r}
 # Full Data of Route 10 from Jan 1 2026 to Nov 30 2026
-full_df <- read.csv("../Post-MT_Data_Work_Important/SD-20261117A (Route 10 Stop-Level APC).csv")
+full_df <- read.csv("../Data/Raw/SD-20261117A (Route 10 Stop-Level APC).csv")
 view(full_df) # Its complete data, its justs showing a slice of 3 months as its huge
 ```
 
@@ -127,7 +117,7 @@ print(missing_days) # Only one, it just means they did not record
 # Naming the coliumns with Simple Types
 # WHY: short, clear names make every later line easier to read and check.
 full_df <- full_df %>%
-  rename(service_day   = service_day,               # type of service day: WK / SAT / SUN / HOL / RED
+  rename(service_day   = srv,               # type of service day: WK / SAT / SUN / HOL / RED
          direction     = dir,
          path_taken    = pattern,                                          # N or S
          bus_id        = veh,               # bus number
@@ -137,29 +127,34 @@ full_df <- full_df %>%
          stop_position_in_trip  = stop_seq,          # position of the stop within ONE trip
          stop_id       = site_id,           # the number posted at the stop
          stop_name     = stop,
-         delay_sec = adherence,         # RAW: scheduled - actual departure, so NEGATIVE = LATE
+         delay_sec = adherence,         # delay_in sec =  scheduled - actual departure, so NEGATIVE = LATE
          riders_on     = board,             # people who got on at the stop
          riders_off    = alight,            # people who got off at the stop
          riders_aboard = departure_load) %>%   # people on the bus when it left the stop
-  select(-line_id)                          # always 10, tells us nothing
+  select(-line_id)                          # Route 10 isn't changing so tells u nothing. 
+
+head(full_df)
 ```
 
 ```{r}
- # Rename srv to service day so its clear
-full_df <- full_df %>% rename(service_day = srv)
 
-# Day of the week from the date (date is the SERVICE day, so after-midnight trips count toward the day they started)
+# Day of the week from the date -- date is the SERVICE day ( As per notes :  After-midnight trips count toward the day they started)
 full_df$day <- factor(format(full_df$date, "%a"),
                       levels = c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"))   # fixes Mon-Sun order
 
+head(full_df)
+
 # Days and rows per service day
-full_df %>% group_by(service_day) %>% summarise(days = n_distinct(date), rows = n())
+full_df %>% 
+  group_by(service_day) %>%
+  summarise(days = n_distinct(date), rows = n())
 
 # Do service days match the real day of the week?
 table(day = full_df$day, service_day = full_df$service_day)
 
 # Rows per month
-full_df %>% count(month = as.integer(format(date, "%m")))
+full_df %>% 
+  count(month = as.integer(format(date, "%m")))
 ```
 
 
@@ -168,29 +163,53 @@ full_df %>% count(month = as.integer(format(date, "%m")))
 
 
 ```{r}
-# (b) Check the raw codes against the real day of the week FIRST (before relabeling)
-table(day = full_df$day, service_day = full_df$service_day)
-
-# (c) Clearer labels. SAT and SUN are combined into Weekend; `day` still tells Saturday from Sunday.
+# Clearer labels. SAT and SUN are combined into Weekend; `day` still tells Saturday from Sunday.
 full_df$service_day <- factor(
   case_when(full_df$service_day == "WK"  ~ "Weekday",
             full_df$service_day %in% c("SAT", "SUN") ~ "Weekend",
             full_df$service_day == "HOL" ~ "Holiday",
             full_df$service_day == "RED" ~ "Reduced Service"),
-  levels = c("Weekday", "Weekend", "Holiday", "Reduced Service"))   # fixed order for tables and charts
+  levels = c("Weekday", "Weekend", "Holiday", "Reduced Service"))   
 
 # (d) Days and rows per service day
-full_df %>% group_by(service_day) %>% summarise(days = n_distinct(date), rows = n())
+full_df %>% 
+  group_by(service_day) %>%
+  summarise(days = n_distinct(date), rows = n())
 ```
 ```{r}
-library(ggplot2)   # plotting (install once: install.packages("ggplot2"))
+# Share of rows recorded and frequency between weekday vs weekend
 
-# ---------- PREP: one row per DATE with the number of real trips that day ----------
+full_df %>%
+  filter(service_day %in% c("Weekday", "Weekend")) %>%
+  ggplot(aes(x = service_day, y = after_stat(count / sum(count)), fill = service_day)) +
+  geom_bar(width = 0.5, show.legend = FALSE) + # bar chart
+  geom_text(
+    aes(label = paste0(
+      percent(after_stat(count / sum(count)), accuracy = 0.1),
+      "\n(~", percent(after_stat(count / sum(count)) / ifelse(after_stat(x) == 1, 5, 2), accuracy = 0.01), " / day)"
+    )),
+    stat = "count",
+    vjust = -0.3
+  ) + # shows percentages weekend vs weekday by per day as well
+  scale_y_continuous(labels = percent_format(), limits = c(0, 0.90)) +
+  scale_fill_manual(values = c("Weekday" = "#2563EB", "Weekend" = "#F59E0B")) +
+  labs(title = "Share of Stop Visits : Weekday vs. Weekend", x = NULL, y = "Percentage of Stop Visits") +
+  theme_minimal()
+
+
+```
+
+
+
+```{r}
+# Trips per date to see service throughout the week
 # WHY trips and not rows: rows are stop visits, so a longer pattern would look like "more service".
 trips_per_date <- full_df %>%
   group_by(date, day, service_day) %>%
   summarise(trips = n_distinct(trip), .groups = "drop")      # a trip number on a date = one real trip
 
+
+trips_per_date
 ```
 
 
@@ -209,7 +228,7 @@ ggplot(trips_per_date, aes(day, trips, colour = service_day)) +
 ```
 
 ```{r}
-#  VIZ 3 (creative): Calendar heatmap of the whole year 
+#  Calendar heatmap of the whole year 
 
 # One square per date. Darker = more trips. Shows holidays, the missing day, and schedule changes in one glance.
 cal <- data.frame(date = seq(as.Date("2026-01-01"), as.Date("2026-11-30"), by = "day")) %>%
@@ -224,6 +243,975 @@ ggplot(cal, aes(week, dow, fill = trips)) +
 
 
 ```
+
+
+## Delay Analysis
+
+
+
+```{r}
+# Which delay values to Trust? We've 637 extreme delay >60 mins. So not taking into account the extreme values as it will skew our results.
+# So for us even, we're taking it extreme and outlier even its more than 30 minutes late(delayed)
+
+# `delay_ok` = we have a delay value AND it is not extreme. Every average below uses delay_ok only.
+
+
+full_df <- full_df %>%
+  mutate(extreme_delay = abs(delay_sec) > 1800, # more than 30 mins of delay is extreme and counted as outliers 
+         delay_ok      = !is.na(delay_sec) & !extreme_delay,
+         is_timepoint  = !is.na(time_point))                  # time points = official schedule-adherence stops
+
+mean(full_df$delay_ok)   # 91% of delays are valid, non-outlier delay data (we can use this)  
+
+head(full_df)
+
+
+```
+
+
+```{r}
+# hour of delay analysis -- as hours of delay can play a role in terms of predicting delays --- share of stop visits we'll use is (~91%) and  Hours past 24 = after midnight (readme).
+full_df <- full_df %>%
+  mutate(scheduled_sec = as.numeric(hms(sched_time)),
+         hour = floor(scheduled_sec / 3600),
+         period = case_when(hour < 6  ~ "Early (before 6am)",
+                            hour < 9  ~ "AM peak (6-9am)",
+                            hour < 15 ~ "Midday (9am-3pm)",
+                            hour < 18 ~ "PM peak (3-6pm)",
+                            hour < 22 ~ "Evening (6-10pm)",
+                            TRUE      ~ "Late night (10pm+)"),
+         period = factor(period, levels = c("Early (before 6am)", "AM peak (6-9am)", "Midday (9am-3pm)",
+                                            "PM peak (3-6pm)", "Evening (6-10pm)", "Late night (10pm+)")),
+         month = month(date))
+
+
+# So that After midnight times stays correct and also we don't err on day light savings
+full_df$sched_datetime <- force_tz(as_datetime(full_df$date) + seconds(full_df$scheduled_sec),
+                                   tzone = "America/Chicago", roll_dst = c("post", "pre"))
+
+head(full_df)
+
+```
+
+```{r}
+# Taking into account schedule changes throughout the year
+# why: B'coz schedules change during the year, so we compare like with like.
+# So lets compare consecutive weekdays: if >= 5% of (trip, stop) pairs change time or stop_id, flag a schedule change.-- B'coz schedule is our baseline to measure
+
+wk <- full_df %>%
+  filter(service_day == "Weekday") %>%
+  distinct(date, trip, stop_position_in_trip, stop_id, scheduled_sec)
+
+wk_list <- split(wk, wk$date)
+
+changes <- sapply(seq_along(wk_list)[-1], function(i) {
+  m <- inner_join(wk_list[[i - 1]], wk_list[[i]],
+                  by = c("trip", "stop_position_in_trip"),
+                  suffix = c("0", "1"))
+  mean(m$scheduled_sec0 != m$scheduled_sec1 | m$stop_id0 != m$stop_id1, na.rm = TRUE)
+})
+
+change_dates <- as.Date(names(wk_list)[-1][changes >= 0.05])
+print(change_dates)
+
+# Assign schedule period numbers (1, 2, 3...) to every row in full_df
+full_df$sched_period <- findInterval(full_df$date, change_dates) + 1L
+
+rm(wk, wk_list)
+
+# These  6-7 day can be seen as potential scedule change and since Metro Tranit does few minutes schedule change and its important for us to take that into account.
+```
+
+```{r}
+# Breaking the Total delay into driving excess ( how late it started, trafiic, signal etc)  delay and stop dwell time (passenger boading delays)
+# delay_added = dwell + run_excess (measured as lateness added, in minutes)
+full_df <- full_df %>%
+  mutate(
+    arrived_sec  = as.numeric(hms(as.character(act_arrive))),
+    departed_sec = as.numeric(hms(as.character(act_depart))),
+    delay_min    = delay_sec / 60
+  ) %>%
+  arrange(date, trip, stop_position_in_trip) %>%
+  group_by(date, trip) %>%
+  mutate(
+    neighbour       = (stop_position_in_trip - lag(stop_position_in_trip)) == 1, # no skipped stop in between
+    is_first        = stop_position_in_trip == min(stop_position_in_trip),
+    is_last         = stop_position_in_trip == max(stop_position_in_trip),
+    d_prev          = if_else(lag(delay_ok) & neighbour, lag(delay_min), NA_real_),
+    delay_added_min = if_else(delay_ok, -(delay_min - d_prev), NA_real_),       # positive = got later
+    dwell_min       = (departed_sec - arrived_sec) / 60,
+    run_min         = (arrived_sec - lag(departed_sec)) / 60,
+    sched_seg_min   = (scheduled_sec - lag(scheduled_sec)) / 60,
+    run_excess_min  = if_else(neighbour, run_min - sched_seg_min, NA_real_)
+  ) %>%
+  ungroup() %>%
+  select(-d_prev)
+
+# Flagging the clock glitches (negative driving or dwell time) and blank those pieces
+full_df <- full_df %>%
+  mutate(
+    bad_pieces     = coalesce(run_min < 0 | dwell_min < 0, FALSE),
+    dwell_min      = if_else(bad_pieces, NA_real_, dwell_min),
+    run_excess_min = if_else(bad_pieces, NA_real_, run_excess_min)
+  )
+
+# Proof that dwell + run_excess = delay_added (should print ~ 0, e.g., 1e-14):
+chk <- full_df %>% filter(!is.na(delay_added_min), !is.na(dwell_min), !is.na(run_excess_min))
+max(abs(chk$delay_added_min - (chk$dwell_min + chk$run_excess_min)))
+rm(chk)
+
+# Flag single-segment jumps > 10 min as outliers (breakdowns, detours, or clock errors)
+quantile(abs(full_df$delay_added_min), c(.5, .99, .999, .9999), na.rm = TRUE)
+full_df$added_outlier <- abs(full_df$delay_added_min) > 10
+sum(full_df$added_outlier, na.rm = TRUE)
+
+
+
+```
+Result : 99% of stop-to-stop movements or delays are within 3 minutes. 
+
+
+```{r}
+# Saving the stop visit table
+write_parquet(full_df, "route10_delay.parquet")
+gc()          
+```
+
+```{r}
+# Trip level Analysis b'coz delay is carried along a trip and from one trip to the next of the same bus, so we like need a seperate trip table.
+# Trip order in the day is coming from stop_position_in_day (the stop's position in the bus's whole day).
+
+first_last <- function(x, i) x[i][1]
+gc()                                                         
+
+trips_df <- full_df %>%
+  select(date, trip, bus_daily_schedule, service_day, day, month, sched_period, direction, path_taken,
+         stop_position_in_trip, stop_position_in_day, scheduled_sec, arrived_sec, departed_sec,
+         delay_min, delay_ok, riders_on, riders_aboard) %>%
+  group_by(date, trip, bus_daily_schedule) %>%
+  summarise(
+    service_day          = first(service_day),
+    day                  = first(day),
+    month                = first(month),
+    sched_period         = first(sched_period),
+    direction            = first(direction),
+    path_taken           = first(path_taken),
+    n_stops              = n(),
+    first_stop_in_day    = suppressWarnings(min(stop_position_in_day, na.rm = TRUE)),
+    start_sec            = scheduled_sec[which.min(stop_position_in_trip)],
+    end_sec              = scheduled_sec[which.max(stop_position_in_trip)],
+    start_delay          = -first_last(delay_min, which.min(stop_position_in_trip)),  # positive = minutes late
+    end_delay            = -first_last(delay_min, which.max(stop_position_in_trip)),  # positive = minutes late
+    start_ok             = first_last(delay_ok,   which.min(stop_position_in_trip)),
+    end_ok               = first_last(delay_ok,   which.max(stop_position_in_trip)),
+    start_arrive_sec     = first_last(arrived_sec,  which.min(stop_position_in_trip)),
+    last_depart_sec      = first_last(departed_sec, which.max(stop_position_in_trip)),
+    riders_on_total      = sum(riders_on, na.rm = TRUE),
+    share_counts_missing = mean(is.na(riders_on)),
+    max_load             = suppressWarnings(max(riders_aboard, na.rm = TRUE)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    first_stop_in_day = if_else(is.infinite(first_stop_in_day), NA_real_, as.numeric(first_stop_in_day)),
+    max_load          = if_else(is.infinite(max_load), NA_real_, as.numeric(max_load)),
+    start_hour        = floor(start_sec / 3600),
+    start_delay       = if_else(start_ok, start_delay, NA_real_),
+    end_delay         = if_else(end_ok,   end_delay,   NA_real_),
+    added_en_route    = end_delay - start_delay               # positive = bus got later during the trip
+  ) %>%
+  arrange(date, bus_daily_schedule, first_stop_in_day) %>%
+  group_by(date, bus_daily_schedule) %>%
+  mutate(
+    trip_number_in_day = row_number(),                        # 1st, 2nd, 3rd ... trip of this bus today
+    prev_end_delay     = lag(end_delay),                      # lateness at the end of the bus's previous trip
+    prev_end_sec       = lag(end_sec),
+    sched_layover_min  = (start_sec - prev_end_sec) / 60,     # layover the schedule planned
+    actual_layover_min = (start_arrive_sec - lag(last_depart_sec)) / 60
+  ) %>%
+  ungroup()
+
+write_parquet(trips_df, "route10_trips.parquet")
+cat("trips:", nrow(trips_df), "\n")
+
+
+
+```
+Total trips : 55,752 individual bus trips
+
+
+```{r}
+# Taking into account  All stops vs time points which Metro Transit as they officially measure on time performance at time points (major intersections where drivers hold if they are ahead of schedule). Please know that drivers are only required to hold for the schedule at official timepoints, whereas non-timepoint stops only have estimated arrival times that can make a bus appear artificially early or late even when it is running properly.
+
+
+source("../Data/Raw/helpers.R")
+
+cols <- c("date", "day", "month", "service_day", "sched_period", "direction", "is_timepoint",
+          "hour", "period", "delay_min", "delay_ok")
+df <- load_delay(cols) %>%
+  filter(delay_ok) %>%
+  mutate(delay_min = -delay_min) # Flip sign so POSITIVE = late, NEGATIVE = early
+
+# ---------- CELL 1: HOW LATE IS ROUTE 10 OVERALL? ----------
+# 1. Permanently fix is_timepoint in route10_delay.parquet
+full_df <- read_parquet("route10_delay.parquet") %>%
+  mutate(is_timepoint = !is.na(time_point) & trimws(time_point) != "")
+
+write_parquet(full_df, "route10_delay.parquet")
+rm(full_df, raw_tp)
+gc()
+
+# 2. Reload df and re-run Cell 1 with true time points
+cols <- c("date", "day", "month", "service_day", "sched_period", "direction", "is_timepoint",
+          "hour", "period", "delay_min", "delay_ok")
+df <- load_delay(cols) %>%
+  filter(delay_ok) %>%
+  mutate(delay_min = -delay_min) # POSITIVE = late, NEGATIVE = early
+
+overall <- bind_rows(
+  df %>% group_by(service_day) %>% summarise_delay() %>% mutate(stops = "All stops", .before = 1),
+  df %>% filter(is_timepoint) %>% group_by(service_day) %>% summarise_delay() %>% mutate(stops = "Time points only", .before = 1)
+)
+print(overall)
+write.csv(overall, "tables/6_overall_delay.csv", row.names = FALSE)
+
+
+
+
+
+# Check what values time_point actually holds in route10_delay.parquet
+raw_tp <- read_parquet("route10_delay.parquet", col_select = "time_point")
+table(raw_tp$time_point, useNA = "always") # Because R treats "" as non-NA, !is.na(time_point) was marking all 2.33 million regular stops as time points!
+
+
+```
+
+Regarding skewness Pattern (mean > median): We see Across every single row, the mean (3.5 min) sits roughly 1 minute higher than the median (2.4 min), confirming a right-skewed distribution caused by a tail of severely delayed buses. --- Its only like 1 min delay difference not big difference in terms of even differentiating between All Stop vs Time points
+
+
+```{r}
+# Seeing the shape of delay ( whole distrubution not just the mean) -- skewed due to some outlies but yeah mostly in under 10 mins 99.9%
+p <- df %>% filter(service_day == "Weekday", is_timepoint, delay_min > -8, delay_min < 25) %>%
+  ggplot(aes(delay_min)) +
+  annotate("rect", xmin = -1, xmax = 4, ymin = -Inf, ymax = Inf, fill = "seagreen", alpha = 0.12) +
+  geom_histogram(binwidth = 0.5, fill = "steelblue", colour = "white") +
+  geom_vline(xintercept = 0) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Weekday departure delay at time points",
+       subtitle = "Green band = 'on time' (1 min early to 4 min late). Right tail pulls the mean above the median.",
+       x = "Delay (minutes, positive = late)", y = "Stop visits")
+save_fig(p, "6a_delay_distribution.png")
+print(p) # Added print(p) so you can view the chart right inside your RStudio notebook
+
+```
+
+```{r}
+# Delay in hour of the day
+by_date_hour <- df %>%
+  filter(hour >= 5, hour <= 24, service_day %in% c("Weekday", "Weekend")) %>%
+  mutate(group = if_else(service_day == "Weekday", "Weekday", as.character(day))) %>%
+  group_by(group, date, hour) %>%
+  summarise(delay = mean(delay_min), late = mean(delay_min > 4), n = n(), .groups = "drop") %>%
+  filter(n >= 20)                                              # ignore hours with almost no stop visits
+
+hour_profile <- by_date_hour %>%
+  group_by(group, hour) %>%
+  reframe(mean_ci(delay), pct_late = 100 * mean(late)) %>%
+  rename(mean_delay = mean)
+
+write.csv(hour_profile, "tables/6_hour_profile.csv", row.names = FALSE)
+
+p <- ggplot(hour_profile, aes(hour, mean_delay, colour = group, fill = group)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15, colour = NA) +
+  geom_line(linewidth = 1) +
+  scale_x_continuous(breaks = seq(5, 24, 2)) +
+  labs(title = "Average delay by scheduled hour of day",
+       subtitle = "Mean over dates; band = 95% confidence interval. Hours above 24 = after midnight",
+       x = "Scheduled hour", y = "Average delay (minutes)", colour = NULL, fill = NULL)
+save_fig(p, "6b_delay_by_hour.png")
+print(p)
+
+```
+Result :  Evenings/night peak (around 7:00 PM to 10:00 PM, hours 19–22). Interesting real world Transit Patterns. 
+
+
+```{r}
+#  HOUR of the of the weekHEATMAP 
+heat <- df %>%
+  filter(hour >= 5, hour <= 24, service_day %in% c("Weekday", "Weekend")) %>%
+  group_by(day, date, hour) %>%
+  summarise(delay = mean(delay_min), n = n(), .groups = "drop") %>%
+  filter(n >= 20) %>%
+  group_by(day, hour) %>%
+  summarise(mean_delay = mean(delay), dates = n(), .groups = "drop") %>%
+  filter(dates >= 10)                                          # at least 10 dates behind every square
+
+p <- ggplot(heat, aes(hour, factor(day, levels = rev(DAY_LEVELS)), fill = mean_delay)) +
+  geom_tile(colour = "white") +
+  scale_fill_viridis_c(option = "magma", direction = -1, name = "Avg delay\n(min)") +
+  scale_x_continuous(breaks = seq(5, 24, 2)) +
+  labs(title = "When is Route 10 latest? (hour x day of week)", x = "Scheduled hour", y = NULL)
+save_fig(p, "6c_heatmap_hour_day.png", w = 9, h = 4)
+print(p)
+
+```
+Result : It shows that Friday evenings (hours 19–24, 7:00 PM–midnight) and weekend afternoons/evenings (Sat & Sun) are generally  4.5 to 5+ minutes late, while Monday–Thursday evenings clear out much earlier. (Again : Not big of a difference )
+
+
+
+```{r}
+#  DAY OF WEEK delayness 
+
+ daily<-df %>% 
+  filter(service_day %in% c("Weekday", "Weekend")) %>%
+  group_by(date, day, month, sched_period, service_day) %>%
+  summarise(
+    mean_delay   = mean(delay_min),
+    median_delay = median(delay_min),
+    pct_late     = 100 * mean(delay_min > 4),
+    visits       = n(),
+    .groups      = "drop"
+  ) %>%
+  filter(visits > 2000)                                        # drop partial days (e.g. a few trips only)
+
+write.csv(daily, "tables/6_daily_delay.csv", row.names = FALSE)
+
+print(daily %>% group_by(day) %>% reframe(mean_ci(mean_delay)) %>% mutate(across(where(is.numeric), ~ round(.x, 2))))
+
+fit <- aov(mean_delay ~ day, data = daily)
+print(summary(fit))                                            # is there ANY difference between days of week?
+
+print(TukeyHSD(fit)$day[, c("diff", "lwr", "upr", "p adj")] %>%
+        round(3) %>%
+        as.data.frame() %>%
+        filter(`p adj` < 0.05))                                # which pairs differ (family-wise error controlled)
+
+p <- ggplot(daily, aes(day, mean_delay)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey92") +
+  geom_jitter(width = 0.15, alpha = 0.4, colour = "steelblue") +
+  labs(title = "Average delay per date, by day of week", subtitle = "Each dot is one date",
+       x = NULL, y = "Average delay that day (minutes)")
+save_fig(p, "6d_delay_by_weekday.png", w = 8, h = 5)
+print(p)
+
+```
+1. Step 1: ANOVA (aov()) — "Is there ANY difference at all?" -- No 
+
+2. Step 2: Tukey's HSD (TukeyHSD()) — "Which specific pairs of days differ?"
+Because your ANOVA (summary(fit)) and TukeyHSD(fit) printed right above the plot in your R console, those exact numbers confirm statistically what your eyes already see: Friday, Saturday, and Sunday are significantly later than Monday and Tuesday (p adj < 0.05). -- Eventhough its siginifcant but not in real world 
+
+
+```{r}
+# Weekday avg through 2026 
+
+change_dates <- df %>%
+  filter(service_day == "Weekday") %>%
+  group_by(sched_period) %>%
+  summarise(start = min(date)) %>%
+  filter(sched_period > 1)
+
+wkd <- daily %>%
+  filter(service_day == "Weekday") %>%
+  mutate(
+    z       = (mean_delay - median(mean_delay)) / mad(mean_delay),    # robust z-score: how unusual is the day?
+    unusual = z > 2.5
+  )
+
+print(wkd %>% filter(unusual) %>% arrange(desc(z)) %>% select(date, day, mean_delay, pct_late, z) %>% head(15))
+write.csv(wkd %>% filter(unusual) %>% arrange(desc(z)), "tables/6_unusual_days.csv", row.names = FALSE)
+
+p <- ggplot(wkd, aes(date, mean_delay)) +
+  geom_vline(data = change_dates, aes(xintercept = start), linetype = "dashed", colour = "grey40") +
+  geom_point(aes(colour = unusual), alpha = 0.7, show.legend = FALSE) +
+  geom_smooth(method = "loess", span = 0.3, se = FALSE, colour = "black", linewidth = 0.8) +
+  geom_text(data = filter(wkd, unusual), aes(label = format(date, "%b %d")), vjust = -0.7, size = 3, check_overlap = TRUE) +
+  scale_colour_manual(values = c("FALSE" = "steelblue", "TRUE" = "firebrick")) +
+  labs(title = "Weekday average delay through 2026",
+       subtitle = "Dashed = schedule/detour change dates; red = unusually bad days (robust z > 2.5)",
+       x = NULL, y = "Average delay that day (minutes)")
+save_fig(p, "6e_delay_through_year.png", w = 10, h = 5)
+print(p)
+
+# Month effect: compare months using one value per weekday date
+month_tab <- wkd %>%
+  group_by(month) %>%
+  reframe(mean_ci(mean_delay)) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+print(month_tab)
+print(summary(aov(mean_delay ~ factor(month), data = wkd)))
+
+```
+We see Steady Seasonal Climb (January → August/September): Average weekday delay starts very low in January–February (~2.2 minutes) and climbs steadily through spring and summer to peak around August–October (~3.8–4.0 minutes) before dipping back down after the late-November schedule change (dashed line).
+
+
+
+
+
+```{r}
+source("../Data/Raw/helpers.R")
+
+# TRIP LEVEL - delay brought in vs delay added en route 
+tr <- load_trips() %>% filter(service_day == "Weekday", !is.na(start_delay), !is.na(end_delay))
+cat("weekday trips used:", nrow(tr), "\n")
+
+trip_summary <- tr %>%
+  group_by(direction, period, date) %>% filter(n() >= 5) %>%
+  summarise(`Leaves first stop` = mean(start_delay), `Arrives last stop` = mean(end_delay),
+            `Added en route` = mean(added_en_route), .groups = "drop") %>%
+  pivot_longer(c(`Leaves first stop`, `Arrives last stop`, `Added en route`), names_to = "measure", values_to = "v") %>%
+  group_by(direction, period, measure) %>% reframe(mean_ci(v))
+
+overall_trip <- tr %>% group_by(direction, date) %>%
+  summarise(start = mean(start_delay), end = mean(end_delay), added = mean(added_en_route), .groups = "drop") %>%
+  group_by(direction) %>% summarise(across(c(start, end, added), mean), .groups = "drop")
+print(overall_trip)
+write.csv(trip_summary, "tables/7_trip_start_end_added.csv", row.names = FALSE)
+
+del_brough_del_added <- trip_summary %>% filter(measure != "Added en route") %>%
+  mutate(direction = recode(direction, N = "Northbound", S = "Southbound"),
+         measure = factor(measure, levels = c("Leaves first stop", "Arrives last stop"))) %>%
+  ggplot(aes(period, mean, fill = measure)) +
+  geom_col(position = position_dodge(0.8), width = 0.75) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), position = position_dodge(0.8), width = 0.25) +
+  facet_wrap(~direction) + scale_fill_manual(values = c("grey60", "firebrick"), name = NULL) +
+  scale_x_discrete(labels = function(x) sub(" \\(", "\n(", x)) +
+  labs(title = "Weekday trips: lateness leaving the first stop vs arriving at the last stop",
+       subtitle = "Mean over dates, bars = 95% CI. The gap between the bars is time added en route",
+       x = NULL, y = "Average delay (minutes)") + theme(axis.text.x = element_text(size = 8))
+save_fig(del_brough_del_added, "7a_trip_start_vs_end.png", w = 11, h = 5)
+
+slopes <- tr %>% group_by(date) %>% filter(n() >= 30) %>%
+  summarise(b = coef(lm(end_delay ~ start_delay))[2], .groups = "drop")
+cat("\nPass-through of first-stop lateness to the last stop (slope b):\n"); print(mean_ci(slopes$b))
+
+del_brough_del_added
+
+```
+
+ Northbound vs. Southbound Delay Breakdown (overall_trip)
+
+• Northbound (N):
+	• Leaves first stop (start): 2.84 minutes late on average.
+	• Arrives last stop (end): 4.23 minutes late on average.
+	• Added en route (added): 1.39 minutes gained along the trip.
+	• Takeaway: Northbound buses leave downtown Minneapolis already nearly 3 minutes behind schedule—so about two-thirds (67%) of their final delay is inherited right at the starting terminal, while only 1.39 minutes is picked up on the road.
+• Southbound (S):
+	• Leaves first stop (start): 1.49 minutes late on average.
+	• Arrives last stop (end): 4.70 minutes late on average.
+	• Added en route (added): 3.20 minutes gained along the trip.
+	• Takeaway: Southbound trips start out much closer to on-time (1.49 min), but lose more than twice as much time en route (+3.20 min), ending up even later at the end of the line (4.70 min) than northbound trips.
+
+
+
+
+
+
+
+.
+
+
+
+```{r}
+source("../Data/Raw/helpers.R")
+
+
+cols <- c("date", "service_day", "direction", "path_taken", "trip", "stop_position_in_trip", "stop_id", "stop_name", "is_timepoint",
+          "is_first", "is_last", "hour", "period", "delay_min", "delay_ok", "dwell_min", "riders_on", "riders_off",
+          "riders_aboard")
+df <- load_delay(cols) %>%
+  rename(pattern = path_taken, stop_in_trip = stop_position_in_trip) %>%
+  filter(service_day == "Weekday")
+df$trip_id <- match(paste(df$date, df$trip), unique(paste(df$date, df$trip)))
+
+# DWELL TIME vs PASSENGERS
+dw <- df %>% filter(!is_first, !is_last, !is.na(dwell_min), dwell_min < 5, !is.na(riders_on), !is.na(riders_off)) %>%
+  mutate(dwell_sec = 60 * dwell_min, pax = riders_on + riders_off)
+cat("stop visits in the dwell model:", nrow(dw), "\n")
+
+fit_dwell <- function(x) {
+  m <- lm(dwell_sec ~ riders_on + riders_off, data = x)
+  ct <- coeftest(m, vcov = vcovCL(m, cluster = x$trip_id))
+  tibble(term = c("base_sec_per_stop", "sec_per_boarding", "sec_per_alighting"),
+         est = ct[, 1], lo = ct[, 1] - 1.96 * ct[, 2], hi = ct[, 1] + 1.96 * ct[, 2], r2 = summary(m)$r.squared)
+}
+dwell_overall <- bind_rows(
+  fit_dwell(dw) %>% mutate(group = "All middle stops"),
+  fit_dwell(filter(dw, is_timepoint)) %>% mutate(group = "Time points"),
+  fit_dwell(filter(dw, !is_timepoint)) %>% mutate(group = "Ordinary stops"))
+print(dwell_overall %>% mutate(across(where(is.numeric), ~ round(.x, 2))))
+
+dwell_by_period <- dw %>% filter(!is.na(period)) %>% group_by(period) %>% group_modify(~ fit_dwell(.x))
+print(dwell_by_period %>% mutate(across(where(is.numeric), ~ round(.x, 2))) %>% filter(term != "base_sec_per_stop"))
+write.csv(bind_rows(dwell_overall, dwell_by_period %>% mutate(group = as.character(period)) %>% ungroup() %>% select(-period)),
+          "tables/8_dwell_model.csv", row.names = FALSE)
+
+p <- dw %>% mutate(pax_bin = pmin(pax, 12), stop_type = if_else(is_timepoint, "Time point", "Ordinary stop")) %>%
+  group_by(stop_type, pax_bin) %>%
+  summarise(med = median(dwell_sec), q1 = quantile(dwell_sec, .25), q3 = quantile(dwell_sec, .75), n = n(), .groups = "drop") %>%
+  filter(n >= 200) %>%
+  ggplot(aes(pax_bin, med, colour = stop_type, fill = stop_type)) +
+  geom_ribbon(aes(ymin = q1, ymax = q3), alpha = 0.15, colour = NA) + geom_line(linewidth = 1) + geom_point() +
+  scale_x_continuous(breaks = 0:12, labels = c(0:11, "12+")) +
+  labs(title = "Standing time at a stop vs number of passengers using it",
+       subtitle = "Line = median, band = middle half of stop visits. Even with 0 passengers a stop costs ~10 seconds",
+       x = "Boardings + alightings at the stop visit", y = "Seconds standing at the stop", colour = NULL, fill = NULL)
+save_fig(p, "8a_dwell_vs_passengers.png", w = 9, h = 5)
+
+```
+• The Fixed Cost of Stopping (0 passengers): Even when 0 riders board or alight (e.g., a request stop where the cord was pulled early, a shift change, or a brief check), standing time still starts around 10–15 seconds.
+• The First Passenger Jump (0 → 1 passenger): Going from 0 to 1 rider causes the biggest single jump—from ~12 seconds up to ~33 seconds at ordinary stops and ~38 seconds at time points. That reflects pulling out of traffic, kneeling/opening doors, fare payment/Go-To card tapping, and merging back into traffic.
+• Diminishing Marginal Time (1 → 12+ passengers): After the first passenger, each additional rider adds a steady ~4 to 7 seconds, and the curve flattens slightly at high volumes (8–12+ riders) because passengers board through the front door at the exact same time other riders exit through the rear door.
+• Time Points Sit Consistently Higher (Teal vs. Red): Across every single passenger volume, the teal line (Time point) sits 6 to 12 seconds above the red line (Ordinary stop), and its shaded interquartile band extends higher—reflecting drivers holding at time points when running ahead of schedule.
+
+
+
+```{r}
+# PASSENGERS vs "JUST STOPPING" - minutes per trip 
+b <- dwell_overall %>% filter(group == "All middle stops") %>% select(term, est) %>% tibble::deframe()
+trips <- load_trips() %>% filter(service_day == "Weekday", share_counts_missing == 0)
+pax_split <- trips %>% group_by(direction, period) %>%
+  summarise(trips = n(), boardings = mean(riders_on_total), stops = mean(n_stops),
+            stopping_min  = mean(b["base_sec_per_stop"] * (n_stops - 2)) / 60,
+            passenger_min = mean((b["sec_per_boarding"] + b["sec_per_alighting"]) * riders_on_total) / 60, .groups = "drop") %>%
+  mutate(share_passenger = passenger_min / (passenger_min + stopping_min))
+print(pax_split %>% mutate(across(where(is.numeric), ~ round(.x, 1))))
+write.csv(pax_split, "tables/8_passenger_vs_stopping_minutes.csv", row.names = FALSE)
+
+```
+
+```{r}
+#  PASSENGERS ALONG THE ROUTE (busiest pattern in each direction) 
+top_pat <- df %>% distinct(date, trip, direction, pattern) %>% count(direction, pattern) %>%
+  group_by(direction) %>% slice_max(n, n = 1, with_ties = FALSE)
+prof <- df %>% semi_join(top_pat, by = c("direction", "pattern")) %>%
+  group_by(direction, stop_id, stop_name) %>%
+  summarise(pos = median(stop_in_trip), is_timepoint = any(is_timepoint),
+            boardings = mean(riders_on, na.rm = TRUE), alightings = mean(riders_off, na.rm = TRUE),
+            load = mean(riders_aboard, na.rm = TRUE),
+            dwell_sec = 60 * mean(dwell_min[dwell_min < 5], na.rm = TRUE),
+            delay = mean(delay_min[delay_ok], na.rm = TRUE), .groups = "drop") %>%
+  group_by(direction) %>% arrange(pos, .by_group = TRUE) %>% mutate(stop_num = row_number()) %>% ungroup() %>%
+  mutate(direction = recode(direction, N = "Northbound", S = "Southbound"))
+write.csv(prof, "tables/8_route_passenger_profile.csv", row.names = FALSE)
+
+p1 <- ggplot(prof, aes(stop_num)) +
+  geom_col(aes(y = boardings), fill = "seagreen", width = 0.8) + geom_col(aes(y = -alightings), fill = "darkorange", width = 0.8) +
+  geom_line(aes(y = load), colour = "black", linewidth = 0.9) + geom_hline(yintercept = 0) +
+  facet_wrap(~direction, ncol = 2) +
+  labs(title = "Passengers along the route (weekday average per trip)",
+       subtitle = "Green = boardings, orange = alightings (below zero), black line = average load on board",
+       x = NULL, y = "Passengers per trip")
+p2 <- ggplot(prof, aes(stop_num, delay)) +
+  geom_line(colour = "steelblue", linewidth = 1) + geom_point(data = filter(prof, is_timepoint), colour = "firebrick", size = 2) +
+  facet_wrap(~direction, ncol = 2) + expand_limits(y = 0) +
+  labs(subtitle = "Average delay leaving each stop (minutes); red dots = time points", x = "Stop number along the trip", y = "Delay (min)")
+save_fig(p1 / p2 + plot_layout(heights = c(3, 2)), "8b_route_passengers_and_delay.png", w = 12, h = 7)
+
+```
+
+
+
+
+
+## Machine Learning 
+--  How my (Sohail's) ML analysis are based on the results we have seen from my exploration and Dooly's Vizualization where he included weather and games data and as per vizualization both weather and games had no significant effect on delay as cofirmed by Jeremy b'coz on games day they releae back up Buses, and they are very snow-prepared. So there isnt big delays and stays within 2-3 minutes and not the biggest of asoiations for delays.
+
+```{r}
+library(tidyverse); library(tidymodels); library(arrow)
+library(sandwich); library(lmtest)
+tidymodels_prefer()
+set.seed(253)
+
+#  BUILDing  ONE ROW PER TRIP, WITH TOTAL DWEL 
+# dwell is per stop visit, so sum it over the MIDDLE stops of each trip
+dwell_trip <- read_parquet("route10_delay.parquet",
+                           col_select = c("date","trip","bus_daily_schedule",
+                                          "dwell_min","is_first","is_last")) %>%
+  filter(!is_first, !is_last) %>%
+  group_by(date, trip, bus_daily_schedule) %>%
+  summarise(dwell_total_min = sum(dwell_min[dwell_min < 5], na.rm = TRUE),
+            dwell_ok_share  = mean(!is.na(dwell_min) & dwell_min < 5),
+            .groups = "drop")
+
+trips_df <- read_parquet("route10_trips.parquet")
+
+d <- trips_df %>%
+  inner_join(dwell_trip, by = c("date","trip","bus_daily_schedule")) %>%
+  filter(service_day == "Weekday",
+         !is.na(start_delay), !is.na(end_delay),      # blank is not zero
+         share_counts_missing == 0,                   # passenger counts complete
+         dwell_ok_share >= 0.9,                       # dwell mostly recorded
+         n_stops > 5) %>%
+  mutate(period = case_when(start_hour < 6  ~ "1 Early",
+                            start_hour < 9  ~ "2 AM peak",
+                            start_hour < 15 ~ "3 Midday",
+                            start_hour < 18 ~ "4 PM peak",
+                            start_hour < 22 ~ "5 Evening",
+                            TRUE            ~ "6 Late night"),
+         period    = factor(period),
+         direction = factor(direction),
+         day       = factor(day, ordered = FALSE)) %>%
+  select(date, end_delay, start_delay, dwell_total_min, riders_on_total,
+         n_stops, direction, period, day, month, trip_number_in_day)
+
+cat("trips used:", nrow(d), " dates:", n_distinct(d$date), "\n")
+
+# data for the models (date and riders_on_total are not predictors here)
+d_model <- d %>% select(-date, -riders_on_total)
+
+#  DATE-GROUPED CROSS-VALIDATION  ( for LASSO Prep)
+folds <- group_vfold_cv(d, group = date, v = 5)
+mets  <- metric_set(rmse, mae, rsq)
+
+# LASSO 
+rec_lasso <- recipe(end_delay ~ ., data = d_model) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(all_predictors())
+
+lasso_spec <- linear_reg(penalty = tune(), mixture = 1) %>% set_engine("glmnet")
+lasso_wf   <- workflow() %>% add_recipe(rec_lasso) %>% add_model(lasso_spec)
+
+lasso_tune <- tune_grid(lasso_wf, resamples = folds, metrics = mets,
+                        grid = grid_regular(penalty(range = c(-4, 0)), levels = 30))
+autoplot(lasso_tune)
+
+best_pen    <- select_by_one_std_err(lasso_tune, metric = "rmse", desc(penalty))
+lasso_final <- lasso_wf %>% finalize_workflow(best_pen) %>% fit(data = d_model)
+
+lasso_coefs <- lasso_final %>% tidy() %>%
+  filter(term != "(Intercept)") %>%
+  arrange(desc(abs(estimate)))
+print(lasso_coefs, n = 30)   # estimate = 0 -> LASSO dropped it
+
+# LASSO coefficient plot 
+lasso_coefs %>%
+  filter(estimate != 0) %>%
+  ggplot(aes(estimate, reorder(term, estimate))) +
+  geom_col(fill = "firebrick") +
+  geom_vline(xintercept = 0) +
+  labs(title = "LASSO coefficients (minutes late at last stop per unit)",
+       x = "Coefficient", y = NULL) +
+  theme_minimal()
+
+# RANDOM FOREST Model
+rec_rf <- recipe(end_delay ~ ., data = d_model)
+
+rf_spec <- rand_forest(mtry = 4, trees = 300, min_n = 30) %>%
+  set_mode("regression") %>%
+  set_engine("ranger", importance = "permutation")
+rf_wf <- workflow() %>% add_recipe(rec_rf) %>% add_model(rf_spec)
+
+rf_cv    <- fit_resamples(rf_wf, resamples = folds, metrics = mets)
+rf_final <- rf_wf %>% fit(data = d_model)
+
+# Variable importance WITHOUT vip: pull scores straight from ranger and plot with ggplot2
+rf_imp <- rf_final %>%
+  extract_fit_engine() %>%
+  ranger::importance() %>%
+  enframe(name = "predictor", value = "importance") %>%
+  arrange(desc(importance))
+print(rf_imp)
+
+rf_imp %>%
+  slice_max(importance, n = 10) %>%
+  ggplot(aes(importance, reorder(predictor, importance))) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Random forest: which predictors matter most?",
+       x = "Permutation importance (increase in error when shuffled)",
+       y = NULL) +
+  theme_minimal()
+
+#  COMPARE: is the forest worth it?
+bind_rows(
+  collect_metrics(lasso_tune) %>% semi_join(best_pen, by = "penalty") %>% mutate(model = "LASSO"),
+  collect_metrics(rf_cv) %>% mutate(model = "Random forest")
+) %>% select(model, .metric, mean, std_err) %>% arrange(.metric, model)
+# If RF is only slightly better than LASSO -> stay with the simple linear story.
+
+# THE NUMBERS YOU REPORT: lm + date-clustered SEs 
+fit <- lm(end_delay ~ start_delay + dwell_total_min + n_stops + direction +
+            period + day + month + trip_number_in_day, data = d)
+
+vc  <- vcovCL(fit, cluster = d$date)
+res <- bind_cols(term = names(coef(fit)),
+                 est  = coef(fit),
+                 as_tibble(coefci(fit, vcov. = vc), .name_repair = ~ c("lo","hi")),
+                 p    = coeftest(fit, vcov. = vc)[, 4])
+print(res %>% mutate(across(where(is.numeric), ~ round(.x, 3))), n = 40)
+cat("R2:", round(summary(fit)$r.squared, 3), "\n")
+
+#  PASSENGERS -> DWELL -> DELAY (chain) 
+fit_dw <- lm(dwell_total_min ~ riders_on_total + n_stops, data = d)
+b_pax  <- coef(fit_dw)["riders_on_total"]   # standing minutes per extra boarding
+b_dw   <- coef(fit)["dwell_total_min"]      # minutes late at end per extra standing minute
+cat(sprintf("10 more boardings -> %.2f more standing min -> %.2f more min late at last stop\n",
+            10 * b_pax, 10 * b_pax * b_dw))
+
+#  CARRY-OVER INTO THE BUS'S NEXT TRIP (snowball) 
+carry <- trips_df %>%
+  filter(service_day == "Weekday", !is.na(prev_end_delay), !is.na(start_delay),
+         !is.na(sched_layover_min)) %>%
+  mutate(layover_bin = cut(sched_layover_min, c(-Inf, 5, 10, 15, 30, Inf),
+                           labels = c("<5","5-10","10-15","15-30","30+")))
+
+carry %>% group_by(layover_bin) %>%
+  group_modify(~ {
+    m  <- lm(start_delay ~ prev_end_delay, data = .x)
+    ci <- coefci(m, vcov. = vcovCL(m, cluster = .x$date))["prev_end_delay", ]
+    tibble(trips = nrow(.x), carryover_slope = coef(m)["prev_end_delay"], lo = ci[1], hi = ci[2])
+  }) %>% mutate(across(where(is.numeric), ~ round(.x, 2)))
+```
+Results and Interpretations : 
+The tuning plot: error is flat from 1e-4 up to about 1e-2 and only climbs at larger penalties. You have a handful of predictors and a lot of trips, so LASSO is barely shrinking anything and will look almost identical to plain lm. That's fine. It means the simple linear model isn't overfitting.
+Accuracy: cross-validated R² is about 0.36, RMSE about 4.6 min and MAE about 3.4 min. The predictors explain roughly a third of the variation in end-of-trip lateness. The rest is traffic, signals, weather and incidents, which aren't in this data.
+The forest ranking: standing time (28.2) comes first, lateness at the first stop (11.6) second, and time of day (8.2) third. The rest are small, and day of week is close to nothing. That matches the story you were after. The importance numbers are increases in squared error, not minutes, so use them to rank only.
+
+
+
+
+
+
+Yes, this is a sensible result, and the two things you asked about are in there. The coefficients are in minutes late at the last stop, and LASSO kept 12 of the 15 terms at penalty 0.0788.
+
+
+
+- start_delay	0.489	Each extra minute late at the first stop leaves about 0.5 min of lateness at the last stop. The other half is recovered, mostly by holding at time points and schedule slack.
+dwell_total_min	0.627	Each extra minute standing at stops adds about 0.63 min of lateness at the end. It's below 1 because some of it is recovered too.
+
+T- he other kept terms are small. Southbound ends about 0.4 min later than northbound, Friday about 0.4 min later than Monday, and each later month adds about 0.14 min (roughly 1.4 min from January to November). Tuesday, Wednesday and Evening were shrunk to 0, so they look the same as their baselines (Monday and Early).
+
+
+
+
+
+```{r}
+
+# ROUTE 10 - ML EVALUATION VISUALS (LASSO vs Random forest vs "mean only" baseline)
+
+library(tidyverse); library(tidymodels)
+tidymodels_prefer()
+theme_set(theme_minimal(base_size = 12))
+dir.create("figs", showWarnings = FALSE)
+save_plot <- function(p, name, w = 9, h = 5) {
+  ggsave(file.path("figs", name), p, width = w, height = h, dpi = 150, bg = "white")
+  print(p)
+}
+
+MODEL_LEVELS <- c("Mean only (baseline)", "LASSO", "Random forest")
+MODEL_COLS   <- c("Mean only (baseline)" = "grey60", "LASSO" = "firebrick", "Random forest" = "steelblue")
+nice <- c(dwell_total_min = "Time standing at stops", start_delay = "Lateness at first stop",
+          period = "Time of day", n_stops = "Number of stops",
+          trip_number_in_day = "Trip number in bus's day", month = "Month",
+          direction = "Direction (N/S)", day = "Day of week")
+
+#  ONE PASS OVER THE FOLDS: out-of-fold predictions + permutation importance
+lasso_wf_final <- lasso_wf %>% finalize_workflow(best_pen)
+
+# same forest as before, without ranger's built-in importance (faster; we compute importance ourselves)
+rf_wf_fast <- workflow() %>% add_recipe(rec_rf) %>%
+  add_model(rand_forest(mtry = 4, trees = 300, min_n = 30) %>%
+              set_mode("regression") %>% set_engine("ranger"))
+
+models     <- list("LASSO" = lasso_wf_final, "Random forest" = rf_wf_fast)
+predictors <- setdiff(names(d_model), "end_delay")
+
+# importance in MINUTES: how much does held-out RMSE rise when one predictor is shuffled?
+perm_rmse <- function(mod, test, reps = 3) {
+  base <- rmse_vec(test$end_delay, predict(mod, test)$.pred)
+  map_dfr(predictors, function(v) {
+    inc <- map_dbl(seq_len(reps), function(i) {
+      shuf <- test; shuf[[v]] <- sample(shuf[[v]])
+      rmse_vec(test$end_delay, predict(mod, shuf)$.pred) - base
+    })
+    tibble(predictor = v, rmse_increase = mean(inc))
+  })
+}
+
+out <- map(seq_along(folds$splits), function(i) {
+  s         <- folds$splits[[i]]
+  train     <- analysis(s)   %>% select(all_of(names(d_model)))
+  test_full <- assessment(s)
+  test      <- test_full %>% select(all_of(names(d_model)))
+  per_model <- imap(models, function(wf, nm) {
+    mod <- fit(wf, train)
+    list(pred = tibble(model = nm, fold = i, date = test_full$date, period = test_full$period,
+                       month = test_full$month, actual = test$end_delay,
+                       pred = predict(mod, test)$.pred),
+         imp  = perm_rmse(mod, test) %>% mutate(model = nm, fold = i))
+  })
+  base <- tibble(model = "Mean only (baseline)", fold = i, date = test_full$date, period = test_full$period,
+                 month = test_full$month, actual = test$end_delay, pred = mean(train$end_delay))
+  # unname() matters: a NAMED list of equal-sized tibbles gets mistaken for one data frame by bind_rows
+  list(pred = bind_rows(c(unname(map(per_model, "pred")), list(base))),
+       imp  = bind_rows(unname(map(per_model, "imp"))))
+})
+preds <- map_dfr(out, "pred") %>% mutate(model = factor(model, levels = MODEL_LEVELS))
+imps  <- map_dfr(out, "imp")  %>% mutate(model = factor(model, levels = MODEL_LEVELS))
+
+# M1. ACCURACY: MAE / RMSE / R2 vs the do-nothing baseline 
+metric_tab <- preds %>%
+  group_by(model, fold) %>%
+  summarise(`MAE (min, lower = better)`  = mae_vec(actual, pred),
+            `RMSE (min, lower = better)` = rmse_vec(actual, pred),
+            `R-squared (higher = better)` = rsq_trad_vec(actual, pred), .groups = "drop") %>%
+  pivot_longer(-c(model, fold), names_to = "metric", values_to = "v") %>%
+  group_by(model, metric) %>%
+  summarise(mean = mean(v), se = sd(v) / sqrt(n()), .groups = "drop")
+print(metric_tab %>% mutate(across(where(is.numeric), ~ round(.x, 3))))
+
+m1 <- ggplot(metric_tab, aes(model, mean, fill = model)) +
+  geom_col(width = 0.65, show.legend = FALSE) +
+  geom_errorbar(aes(ymin = mean - se, ymax = mean + se), width = 0.2) +
+  geom_text(aes(label = round(mean, 2)), vjust = -0.8, size = 3.5) +
+  scale_fill_manual(values = MODEL_COLS) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  facet_wrap(~metric, scales = "free_y") +
+  labs(title = "How much better than guessing the average?",
+       subtitle = "Held-out trips, date-grouped 5-fold CV. Bars = mean over folds, whiskers = +/- 1 SE",
+       x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+save_plot(m1, "12a_accuracy_vs_baseline.png", 10, 4.8)
+
+#  M2. CALIBRATION: when the model says X minutes late, how late is the bus?
+calib <- preds %>% filter(model != "Mean only (baseline)") %>%
+  group_by(model) %>% mutate(bin = ntile(pred, 10)) %>%
+  group_by(model, bin) %>%
+  summarise(m_pred = mean(pred), m_actual = mean(actual), se = sd(actual) / sqrt(n()), .groups = "drop")
+
+m2 <- ggplot(calib, aes(m_pred, m_actual, colour = model)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_errorbar(aes(ymin = m_actual - 1.96 * se, ymax = m_actual + 1.96 * se), width = 0.15) +
+  geom_line() + geom_point(size = 2.5) +
+  scale_colour_manual(values = MODEL_COLS) +
+  facet_wrap(~model) +
+  labs(title = "Calibration: predicted vs actual lateness at the last stop",
+       subtitle = "Trips split into 10 groups by predicted delay. On the dashed line = predictions are right on average",
+       x = "Average predicted minutes late", y = "Average actual minutes late") +
+  theme(legend.position = "none")
+save_plot(m2, "12b_calibration.png", 10, 4.8)
+
+# M3. WHERE ARE THE ERRORS BIGGEST? MAE by time of day 
+mae_period <- preds %>%
+  group_by(model, period) %>%
+  summarise(MAE = mae_vec(actual, pred), n = n(), .groups = "drop") %>%
+  mutate(period = sub("^\\d ", "", as.character(period)))
+period_order <- sub("^\\d ", "", levels(d$period))
+
+m3 <- ggplot(mae_period, aes(factor(period, levels = period_order), MAE, fill = model)) +
+  geom_col(position = position_dodge(0.8), width = 0.75) +
+  scale_fill_manual(values = MODEL_COLS, name = NULL) +
+  labs(title = "Prediction error by time of day",
+       subtitle = "Mean absolute error in minutes. Tall bars = periods the models handle worst (the unexplained part)",
+       x = NULL, y = "MAE (minutes)") +
+  theme(legend.position = "bottom")
+save_plot(m3, "12c_mae_by_period.png", 9.5, 4.8)
+
+# M4. IMPORTANT PREDICTORS IN MINUTES (same yardstick for both models) 
+imp_tab <- imps %>%
+  group_by(model, predictor) %>%
+  summarise(m = mean(rmse_increase), se = sd(rmse_increase) / sqrt(n()), .groups = "drop") %>%
+  mutate(label = coalesce(unname(nice[predictor]), predictor))
+
+m4 <- ggplot(imp_tab, aes(m, reorder(label, m, FUN = max), fill = model)) +
+  geom_col(position = position_dodge(0.8), width = 0.75) +
+  geom_linerange(aes(xmin = m - se, xmax = m + se), position = position_dodge(0.8)) +
+  scale_fill_manual(values = MODEL_COLS, name = NULL, breaks = c("LASSO", "Random forest")) +
+  labs(title = "Which predictors does each model rely on?",
+       subtitle = "Rise in held-out RMSE (minutes) when that predictor is shuffled. Bigger = the model needs it more",
+       x = "Increase in prediction error (minutes of RMSE)", y = NULL) +
+  theme(legend.position = "bottom")
+save_plot(m4, "12d_importance_in_minutes.png", 9, 5)
+
+# M5. RESIDUALS: how wrong, and in which direction? 
+resid_df <- preds %>% filter(model != "Mean only (baseline)") %>%
+  mutate(resid = actual - pred) %>% filter(between(resid, -20, 25))
+mae_lab <- preds %>% filter(model != "Mean only (baseline)") %>%
+  group_by(model) %>% summarise(mae = mae_vec(actual, pred), .groups = "drop")
+
+m5 <- ggplot(resid_df, aes(resid, fill = model)) +
+  geom_histogram(binwidth = 1, colour = "white", show.legend = FALSE) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_text(data = mae_lab, aes(x = Inf, y = Inf, label = sprintf("MAE = %.2f min", mae)),
+            hjust = 1.1, vjust = 1.8, inherit.aes = FALSE) +
+  scale_fill_manual(values = MODEL_COLS) +
+  scale_y_continuous(labels = scales::comma) +
+  facet_wrap(~model) +
+  labs(title = "Prediction errors (actual minus predicted)",
+       subtitle = "Centred near 0 = unbiased. A long right tail = the occasional very late trip nobody predicts",
+       x = "Error (minutes; positive = bus was later than predicted)", y = "Trips")
+save_plot(m5, "12e_residuals.png", 10, 4.5)
+
+#  M6. WHAT SHAPE DOES EACH MODEL LEARN? (average predicted delay as one driver changes) 
+ref <- slice_sample(d_model, n = 4000)
+pdp <- function(var, nm) {
+  grid <- seq(quantile(d_model[[var]], 0.02), quantile(d_model[[var]], 0.98), length.out = 25)
+  map_dfr(grid, function(g) {
+    nd <- ref; nd[[var]] <- g
+    tibble(driver = nm, x = g,
+           LASSO           = mean(predict(lasso_final, nd)$.pred),
+           `Random forest` = mean(predict(rf_final, nd)$.pred))
+  })
+}
+pdp_all <- bind_rows(pdp("start_delay", "Minutes late at first stop"),
+                     pdp("dwell_total_min", "Total minutes standing at stops")) %>%
+  pivot_longer(c(LASSO, `Random forest`), names_to = "model", values_to = "pred")
+
+m6 <- ggplot(pdp_all, aes(x, pred, colour = model)) +
+  geom_line(linewidth = 1.1) +
+  scale_colour_manual(values = MODEL_COLS, name = NULL) +
+  facet_wrap(~driver, scales = "free_x") +
+  labs(title = "What each model says happens as one driver rises (others held typical)",
+       subtitle = "If the forest's curve hugs the LASSO line, the straight-line story is enough",
+       x = NULL, y = "Average predicted minutes late at last stop") +
+  theme(legend.position = "bottom")
+save_plot(m6, "12f_model_implied_curves.png", 10, 4.8)
+
+
+
+
+# Note : I've saved all plots beacue we don't have to run repeatedly
+```
+Results : 
+
+Model	MAE (min)	RMSE (min)	R²
+Mean only	4.43	5.73	0.00
+LASSO	3.44	4.60	0.36
+Random forest	2.92	4.02	0.51
+
+The random forest is clearly better than LASSO, not just slightly. It cuts MAE by about half a minute and explains about 51% of the variation versus 36%. That changes the story from my earlier guess: the straight-line model leaves a lot on the table. The forest is picking up curves or interactions, for example standing time mattering more at certain times of day.
+
+
+Since Ramdom forest captured the non-linear relationship, its doing a great job than Lasso.
+
+
+
+Some of the Limitations I observed after I discussed with Dooly : 
+door_open_time (or departure_time - arrival_time at a stop)	How much time passenger volume, fare payment, or wheelchair ramp deployments, Bike(local buses) take at that specific stop. We do not have this data. I don't think Metro Transit records how much time paying fare inside the Bus causes delays. Also F line which  BRT Bus -- definitely solving things such Faster payment, BRT Route  -- low traffic, signal priority. 
+
+
+
+
+
+
+
+
+AI Statement : I have used AI with regards to syntax especially in doing complex vizualizations and ML and also when the code became repetetive, however I have made all the decsions along the way and interpeted the results and planned everything. 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

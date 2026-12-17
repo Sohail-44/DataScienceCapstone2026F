@@ -1,0 +1,9 @@
+"stops","service_day","visits","mean","median","p90","pct_early","pct_on_time","pct_late"
+"All stops","Weekday",1974641,3.3,2.3,8.6,7,61.1,31.9
+"All stops","Weekend",631323,3.8,2.8,9.7,6.1,56.7,37.2
+"All stops","Holiday",28989,3.3,2.3,8.6,7.1,61.5,31.3
+"All stops","Reduced Service",15104,4.6,3.3,11.2,6.4,50.6,43
+"Time points only","Weekday",398704,3.5,2.4,8.9,5.5,61.1,33.5
+"Time points only","Weekend",128672,4,2.9,9.9,4.6,56.7,38.7
+"Time points only","Holiday",5934,3.5,2.4,9,5.5,61.9,32.7
+"Time points only","Reduced Service",3041,4.7,3.4,11.2,5.3,49.7,45
