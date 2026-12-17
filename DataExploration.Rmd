@@ -1,0 +1,829 @@
+```{r}
+
+library(arrow)
+library(dplyr)
+library(DBI)
+library(duckdb)
+library(readr)
+library(lubridate)
+library(tidyr)
+library(ggplot2)
+gdrive_id <- Sys.getenv("ROUTE10_PARQUET_DRIVE_ID", unset = "1FJLqoFUe_rMqRqiD6SLc267wbs0RDatP")
+local_override <- Sys.getenv("ROUTE10_PARQUET_PATH", unset = "")
+
+apc_path <- if (nzchar(local_override) && file.exists(local_override)) {
+  local_override
+} else {
+  dl_path <- file.path(tempdir(), "route_10_apc_enriched.parquet")
+  if (!file.exists(dl_path)) {
+    googledrive::drive_deauth()
+    googledrive::drive_download(googledrive::as_id(gdrive_id), path = dl_path, overwrite = TRUE)
+  }
+  dl_path
+}
+```
+
+```{r}
+# Match sports and concert time windows to stop timestamps and overwrite the enriched APC parquet in Drive.
+find_clean_file <- function(fname) {
+  candidates <- path.expand(c(
+    file.path(gdrive_clean, fname),
+    file.path("~/Downloads", fname)
+  ))
+  found <- candidates[file.exists(candidates)]
+  if (length(found) > 0) return(found[1])
+  hits <- list.files(gdrive_clean, pattern = paste0("^", fname, "$"), recursive = TRUE, full.names = TRUE)
+  if (length(hits) == 0) stop("Could not find ", fname, " in Drive or ~/Downloads")
+  hits[1]
+}
+
+sports_path   <- find_clean_file("sports_schedule.csv")
+concerts_path <- find_clean_file("concerts_2026.csv")
+
+apc <- read_parquet(apc_path) |>
+  mutate(
+    row_id = row_number(),
+    raw_t = coalesce(
+      na_if(trimws(as.character(act_arrive)), ""),
+      na_if(trimws(as.character(sched_time)), "")
+    ),
+    hr_num  = suppressWarnings(as.integer(sub("^([0-9]{1,2}):.*", "\\1", raw_t))),
+    min_num = suppressWarnings(as.integer(sub("^[0-9]{1,2}:([0-9]{2}):.*", "\\1", raw_t))),
+    sec_num = suppressWarnings(as.integer(sub("^[0-9]{1,2}:[0-9]{2}:([0-9]{2}).*", "\\1", raw_t))),
+    stop_ts = as_datetime(ymd(date), tz = "America/Chicago") +
+      dhours(coalesce(hr_num, 0L)) +
+      dminutes(coalesce(min_num, 0L)) +
+      dseconds(coalesce(sec_num, 0L)),
+    stop_date = as.Date(stop_ts, tz = "America/Chicago")
+  )
+
+apc_dates <- unique(na.omit(apc$stop_date))
+
+sports_raw <- read_csv(sports_path, show_col_types = FALSE) |>
+  mutate(
+    event_type = trimws(as.character(team)),
+    venue      = trimws(as.character(venue)),
+    start_ts   = ymd_hms(game_start_ct, tz = "America/Chicago"),
+    win_start  = start_ts - minutes(60),
+    win_end    = start_ts + minutes(210),
+    label      = paste0(event_type, " @ ", venue)
+  ) |>
+  filter(!is.na(start_ts)) |>
+  select(event_type, venue, label, start_ts, win_start, win_end)
+
+concerts_raw <- read_csv(concerts_path, show_col_types = FALSE) |>
+  mutate(
+    venue    = trimws(as.character(venue)),
+    start_ts = ymd_hms(game_start_ct, tz = "America/Chicago")
+  ) |>
+  filter(!is.na(start_ts), year(start_ts) == 2026) |>
+  group_by(venue, start_ts) |>
+  summarise(
+    event_type = "Concert",
+    label      = paste0(
+      paste(sort(unique(na.omit(trimws(as.character(artist))))), collapse = " / "),
+      " @ ",
+      first(venue)
+    ),
+    .groups = "drop"
+  ) |>
+  mutate(
+    win_start = start_ts - minutes(60),
+    win_end   = start_ts + minutes(240)
+  ) |>
+  select(event_type, venue, label, start_ts, win_start, win_end)
+
+events_tbl <- bind_rows(sports_raw, concerts_raw) |>
+  distinct(event_type, venue, label, win_start, win_end, .keep_all = TRUE) |>
+  arrange(start_ts, venue)
+
+events_by_date <- events_tbl |>
+  rowwise() |>
+  mutate(
+    ev_date = list(seq(
+      as.Date(win_start, tz = "America/Chicago"),
+      as.Date(win_end, tz = "America/Chicago"),
+      by = "day"
+    ))
+  ) |>
+  unnest(ev_date) |>
+  ungroup() |>
+  filter(ev_date %in% apc_dates)
+
+matched <- apc |>
+  filter(stop_date %in% unique(events_by_date$ev_date)) |>
+  select(row_id, stop_date, stop_ts) |>
+  inner_join(
+    events_by_date,
+    by = c("stop_date" = "ev_date"),
+    relationship = "many-to-many"
+  ) |>
+  filter(stop_ts >= win_start, stop_ts <= win_end) |>
+  group_by(row_id) |>
+  summarise(
+    is_event_window    = TRUE,
+    active_event_types = paste(sort(unique(event_type)), collapse = ", "),
+    active_venues      = paste(sort(unique(venue)), collapse = ", "),
+    active_events      = paste(sort(unique(label)), collapse = " | "),
+    .groups = "drop"
+  )
+
+route_10_rebuilt <- apc |>
+  select(-any_of(c(
+    "row_id", "raw_t", "hr_num", "min_num", "sec_num", "stop_ts", "stop_date",
+    "is_event_window", "active_event_types", "active_venues", "active_events"
+  ))) |>
+  mutate(row_id = row_number()) |>
+  left_join(matched, by = "row_id") |>
+  mutate(
+    is_event_window    = coalesce(is_event_window, FALSE),
+    active_event_types = if_else(is_event_window, active_event_types, NA_character_),
+    active_venues      = if_else(is_event_window, active_venues, NA_character_),
+    active_events      = if_else(is_event_window, active_events, NA_character_)
+  ) |>
+  select(-row_id)
+
+write_parquet(route_10_rebuilt, apc_path)
+```
+
+```{r}
+# Compute stop counts and mean/median delay inside and outside event windows.
+ds <- open_dataset(apc_path)
+
+ds |>
+  mutate(delay_min = -adherence / 60) |>
+  filter(!is.na(delay_min), delay_min >= -15, delay_min <= 60) |>
+  group_by(is_event_window) |>
+  summarise(
+    stops = n(),
+    median_late = median(delay_min),
+    avg_late = mean(delay_min)
+  ) |>
+  collect()
+```
+```{r}
+# Run a column summary and count stops by direction, service type, and event window in DuckDB.
+con <- dbConnect(duckdb())
+summary_table <- dbGetQuery(con, sprintf("SUMMARIZE SELECT * FROM read_parquet('%s')", apc_path))
+View(summary_table)
+
+dbGetQuery(con, sprintf("
+  SELECT dir, srv, is_event_window, COUNT(*) AS n_stops
+  FROM read_parquet('%s')
+  GROUP BY dir, srv, is_event_window
+  ORDER BY n_stops DESC
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+# Summarize trip counts, run counts, and driver handoffs per block-day.
+con <- dbConnect(duckdb())
+
+dbGetQuery(con, sprintf("
+  WITH block_summary AS (
+    SELECT
+      date,
+      block,
+      COUNT(DISTINCT trip) AS n_trips,
+      COUNT(DISTINCT run)  AS n_runs
+    FROM read_parquet('%s')
+    WHERE block IS NOT NULL
+    GROUP BY date, block
+  )
+  SELECT
+    COUNT(*)                        AS n_block_days,
+    ROUND(MEDIAN(n_trips), 1)       AS median_trips_per_block,
+    ROUND(AVG(n_trips), 1)          AS mean_trips_per_block,
+    MAX(n_trips)                    AS max_trips_per_block,
+    ROUND(MEDIAN(n_runs), 1)        AS median_runs_per_block,
+    MAX(n_runs)                     AS max_runs_per_block,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE n_runs > 1) / COUNT(*), 1) AS pct_blocks_with_driver_handoff
+  FROM block_summary
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+# Summarize delay metrics by snow, rain/precipitation, and dry weather, and plot median delay.
+con <- dbConnect(duckdb())
+
+wx_delay <- dbGetQuery(con, sprintf("
+  SELECT
+    CASE
+      WHEN snowfall > 0      THEN 'Snow'
+      WHEN precipitation > 0 THEN 'Rain / Precip'
+      ELSE 'Dry / Clear'
+    END AS weather_type,
+    COUNT(*)                                          AS n_stops,
+    ROUND(MEDIAN(-adherence / 60.0), 2)               AS median_late_min,
+    ROUND(AVG(-adherence / 60.0), 2)                  AS mean_late_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2)  AS p90_late_min,
+    ROUND(AVG(temperature_2m), 1)                     AS avg_temp_f,
+    ROUND(AVG(wind_speed_10m), 1)                   AS avg_wind_mph
+  FROM read_parquet('%s')
+  WHERE adherence IS NOT NULL
+  GROUP BY 1
+  ORDER BY median_late_min DESC
+", apc_path))
+
+print(wx_delay)
+
+ggplot(wx_delay, aes(x = reorder(weather_type, median_late_min), y = median_late_min, fill = weather_type)) +
+  geom_col(show.legend = FALSE, width = 0.6) +
+  geom_text(aes(label = paste0(median_late_min, "m")), hjust = -0.15) +
+  coord_flip() +
+  expand_limits(y = max(wx_delay$median_late_min) * 1.15) +
+  labs(
+    title = "Route 10 Median Delay by Weather Condition",
+    x = NULL,
+    y = "Median Delay (Minutes, + = Late)"
+  ) +
+  theme_minimal(base_size = 12)
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+# Save a parquet file with text descriptions for WMO weather codes and print delay stats by code.
+con <- dbConnect(duckdb())
+readable_wx_path <- file.path(gdrive_clean, "route_10_apc_readable_weather.parquet")
+
+dbExecute(con, sprintf("
+  COPY (
+    SELECT
+      *,
+      CASE CAST(weather_code AS INTEGER)
+        WHEN 0  THEN 'Clear sky'
+        WHEN 1  THEN 'Mainly clear'
+        WHEN 2  THEN 'Partly cloudy'
+        WHEN 3  THEN 'Overcast'
+        WHEN 45 THEN 'Fog'
+        WHEN 48 THEN 'Depositing rime fog'
+        WHEN 51 THEN 'Light drizzle'
+        WHEN 53 THEN 'Moderate drizzle'
+        WHEN 55 THEN 'Dense drizzle'
+        WHEN 56 THEN 'Light freezing drizzle'
+        WHEN 57 THEN 'Dense freezing drizzle'
+        WHEN 61 THEN 'Slight rain'
+        WHEN 63 THEN 'Moderate rain'
+        WHEN 65 THEN 'Heavy rain'
+        WHEN 66 THEN 'Light freezing rain'
+        WHEN 67 THEN 'Heavy freezing rain'
+        WHEN 71 THEN 'Slight snow fall'
+        WHEN 73 THEN 'Moderate snow fall'
+        WHEN 75 THEN 'Heavy snow fall'
+        WHEN 77 THEN 'Snow grains'
+        WHEN 80 THEN 'Slight rain showers'
+        WHEN 81 THEN 'Moderate rain showers'
+        WHEN 82 THEN 'Violent rain showers'
+        WHEN 85 THEN 'Slight snow showers'
+        WHEN 86 THEN 'Heavy snow showers'
+        WHEN 95 THEN 'Thunderstorm'
+        WHEN 96 THEN 'Thunderstorm with slight hail'
+        WHEN 99 THEN 'Thunderstorm with heavy hail'
+        ELSE COALESCE(CAST(weather_code AS VARCHAR), 'Unknown')
+      END AS weather_desc
+    FROM read_parquet('%s')
+  ) TO '%s'
+  (FORMAT PARQUET, COMPRESSION ZSTD);
+", apc_path, readable_wx_path))
+
+dbGetQuery(con, sprintf("
+  SELECT
+    weather_code,
+    weather_desc,
+    COUNT(*)                                         AS n_stops,
+    ROUND(MEDIAN(-adherence / 60.0), 2)              AS median_late_min,
+    ROUND(AVG(-adherence / 60.0), 2)                 AS mean_late_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2) AS p90_late_min
+  FROM read_parquet('%s')
+  WHERE adherence IS NOT NULL
+  GROUP BY weather_code, weather_desc
+  ORDER BY n_stops DESC
+", readable_wx_path))
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+# Add a Weekday/Weekend column to a Drive parquet copy and print delay quantiles.
+con <- dbConnect(duckdb())
+daytype_path <- file.path(gdrive_clean, "route_10_apc_enriched_daytype.parquet")
+
+dbExecute(con, sprintf("
+  COPY (
+    SELECT
+      *,
+      CASE
+        WHEN EXTRACT(DOW FROM date) IN (0, 6) THEN 'Weekend'
+        ELSE 'Weekday'
+      END AS day_type
+    FROM read_parquet('%s')
+  ) TO '%s'
+  (FORMAT PARQUET, COMPRESSION ZSTD);
+", apc_path, daytype_path))
+
+dbGetQuery(con, sprintf("
+  SELECT
+    day_type,
+    COUNT(*)                                          AS n_stops,
+    ROUND(MEDIAN(-adherence / 60.0), 2)               AS median_late_min,
+    ROUND(AVG(-adherence / 60.0), 2)                  AS mean_late_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2)  AS p90_late_min
+  FROM read_parquet('%s')
+  WHERE adherence IS NOT NULL
+  GROUP BY day_type
+  ORDER BY day_type
+", daytype_path))
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+# Plot delay boxplots and means inside vs. outside event windows.
+event_df <- open_dataset(apc_path) |>
+  mutate(delay_min = -adherence / 60) |>
+  filter(!is.na(delay_min), delay_min >= -15, delay_min <= 60, !is.na(is_event_window)) |>
+  select(is_event_window, delay_min) |>
+  collect() |>
+  mutate(is_event_window = as.factor(is_event_window))
+
+ggplot(event_df, aes(x = is_event_window, y = delay_min, fill = is_event_window)) +
+  geom_boxplot(outlier.alpha = 0.15, width = 0.5, show.legend = FALSE) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3, fill = "white") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  labs(
+    title = "Delay Distribution by Event Window",
+    subtitle = "Filtered to [-15, 60] minutes; diamond = mean, dashed line = on-time (0m)",
+    x = "Event Window (is_event_window)",
+    y = "Delay (Minutes, + = Late)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+```{r}
+# Plot average passenger departure load across stop sequence by direction.
+con <- dbConnect(duckdb())
+
+load_profile <- dbGetQuery(con, sprintf("
+  SELECT
+    dir,
+    stop_seq,
+    ROUND(AVG(departure_load), 1) AS avg_load,
+    COUNT(*) AS n_obs
+  FROM read_parquet('%s')
+  WHERE departure_load IS NOT NULL
+    AND departure_load >= 0
+    AND departure_load <= 100
+    AND stop_seq IS NOT NULL
+  GROUP BY dir, stop_seq
+  HAVING COUNT(*) >= 30
+  ORDER BY dir, stop_seq
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+
+ggplot(load_profile, aes(x = stop_seq, y = avg_load, color = dir)) +
+  geom_line(linewidth = 0.9, alpha = 0.9) +
+  labs(
+    title = "Average Departure Load by Stop Sequence",
+    subtitle = "Stops with at least 30 observations; departure load capped at 100",
+    x = "Stop Sequence (stop_seq)",
+    y = "Average Departure Load (Passengers)",
+    color = "Direction"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+# Compare median and P90 delay across raw active_event_types labels and baseline.
+con <- dbConnect(duckdb())
+
+event_type_stats <- dbGetQuery(con, sprintf("
+  SELECT
+    CASE
+      WHEN COALESCE(is_event_window, FALSE) = FALSE THEN 'No Event (Baseline)'
+      ELSE COALESCE(NULLIF(TRIM(CAST(active_event_types AS VARCHAR)), ''), 'Unlabeled Event')
+    END AS event_group,
+    COUNT(*)                                         AS n_stops,
+    ROUND(MEDIAN(-adherence / 60.0), 2)              AS median_late_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2) AS p90_late_min
+  FROM read_parquet('%s')
+  WHERE adherence IS NOT NULL
+    AND (-adherence / 60.0) BETWEEN -15 AND 60
+  GROUP BY 1
+  HAVING COUNT(*) >= 30
+  ORDER BY median_late_min DESC
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+print(event_type_stats)
+
+event_type_long <- event_type_stats |>
+  pivot_longer(
+    cols = c(median_late_min, p90_late_min),
+    names_to = "metric",
+    values_to = "minutes"
+  ) |>
+  mutate(
+    metric = recode(
+      metric,
+      median_late_min = "Median (50th pct)",
+      p90_late_min = "Tail / P90 (90th pct)"
+    )
+  )
+
+ggplot(event_type_long, aes(x = reorder(event_group, minutes), y = minutes, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(
+    aes(label = paste0(minutes, "m")),
+    position = position_dodge(width = 0.7),
+    hjust = -0.15,
+    size = 3.2
+  ) +
+  coord_flip() +
+  expand_limits(y = max(event_type_long$minutes) * 1.18) +
+  labs(
+    title = "Route 10 Delay by Event Type",
+    subtitle = "Filtered to [-15, 60] min; groups with at least 30 stops",
+    x = NULL,
+    y = "Delay (Minutes, + = Late)",
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 12)
+```
+```{r}
+# Plot median delay across clock hours comparing event windows vs. non-event baseline.
+con <- dbConnect(duckdb())
+
+hourly_delay <- dbGetQuery(con, sprintf("
+  WITH parsed AS (
+    SELECT
+      COALESCE(
+        NULLIF(TRIM(CAST(act_arrive AS VARCHAR)), ''),
+        NULLIF(TRIM(CAST(sched_time AS VARCHAR)), '')
+      ) AS time_str,
+      CAST(apc_ts AS TIMESTAMP) AS apc_timestamp,
+      COALESCE(is_event_window, FALSE) AS is_ev,
+      -adherence / 60.0 AS delay_min
+    FROM read_parquet('%s')
+    WHERE adherence IS NOT NULL
+      AND (-adherence / 60.0) BETWEEN -15 AND 60
+  ),
+  timed AS (
+    SELECT
+      CASE
+        WHEN regexp_matches(time_str, '^[0-9]{1,2}:[0-9]{2}')
+          THEN CAST(split_part(time_str, ':', 1) AS INTEGER) %% 24
+        ELSE EXTRACT(HOUR FROM apc_timestamp)
+      END AS hour_of_day,
+      CASE WHEN is_ev THEN 'Event Window' ELSE 'No Event' END AS window_status,
+      delay_min
+    FROM parsed
+  )
+  SELECT
+    hour_of_day,
+    window_status,
+    COUNT(*)                                  AS n_stops,
+    ROUND(MEDIAN(delay_min), 2)               AS median_late_min,
+    ROUND(QUANTILE_CONT(delay_min, 0.90), 2)  AS p90_late_min
+  FROM timed
+  WHERE hour_of_day IS NOT NULL
+  GROUP BY 1, 2
+  HAVING COUNT(*) >= 100
+  ORDER BY hour_of_day
+", apc_path)) |>
+  complete(hour_of_day = 0:23, window_status)
+
+dbDisconnect(con, shutdown = TRUE)
+
+ggplot(hourly_delay, aes(x = hour_of_day, y = median_late_min, color = window_status)) +
+  geom_line(linewidth = 1, na.rm = TRUE) +
+  geom_point(size = 2, na.rm = TRUE) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray45") +
+  scale_x_continuous(breaks = seq(0, 23, by = 2)) +
+  labs(
+    title = "Route 10 Median Delay by Clock Hour of Day",
+    subtitle = "GTFS 24+ hour times wrapped via mod 24; min 100 stops per group",
+    x = "Hour of Day (24-Hour Clock)",
+    y = "Median Delay (Minutes, + = Late)",
+    color = NULL
+  ) +
+  theme_minimal(base_size = 12)
+```
+```{r}
+# Standardize comma-separated event tags into sorted combinations and summarize delay quantiles.
+con <- dbConnect(duckdb())
+
+combo_stats <- dbGetQuery(con, sprintf("
+  WITH base AS (
+    SELECT
+      COALESCE(CAST(row_number() OVER () AS VARCHAR), '') AS row_id,
+      -adherence / 60.0 AS delay_min,
+      COALESCE(is_event_window, FALSE) AS is_ev,
+      CAST(active_event_types AS VARCHAR) AS raw_types
+    FROM read_parquet('%s')
+    WHERE adherence IS NOT NULL
+      AND (-adherence / 60.0) BETWEEN -15 AND 60
+  ),
+  split_tokens AS (
+    SELECT
+      b.row_id,
+      b.delay_min,
+      b.is_ev,
+      TRIM(t.token) AS tok
+    FROM base b
+    LEFT JOIN UNNEST(string_split(COALESCE(b.raw_types, ''), ',')) AS t(token)
+      ON b.is_ev = TRUE
+  ),
+  canon AS (
+    SELECT
+      row_id,
+      MAX(delay_min) AS delay_min,
+      CASE
+        WHEN MAX(CAST(is_ev AS INTEGER)) = 0 THEN 'No Event (Baseline)'
+        ELSE COALESCE(
+          NULLIF(
+            string_agg(DISTINCT NULLIF(tok, ''), ', ' ORDER BY NULLIF(tok, '')),
+            ''
+          ),
+          'Unlabeled Event'
+        )
+      END AS event_combo
+    FROM split_tokens
+    GROUP BY row_id
+  )
+  SELECT
+    event_combo,
+    COUNT(*)                                  AS n_stops,
+    ROUND(MEDIAN(delay_min), 2)               AS median_late_min,
+    ROUND(QUANTILE_CONT(delay_min, 0.90), 2)  AS p90_late_min
+  FROM canon
+  GROUP BY event_combo
+  HAVING COUNT(*) >= 100
+  ORDER BY median_late_min DESC
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+print(combo_stats)
+
+combo_long <- combo_stats |>
+  pivot_longer(cols = c(median_late_min, p90_late_min), names_to = "metric", values_to = "minutes") |>
+  mutate(metric = recode(metric, median_late_min = "Median (50th pct)", p90_late_min = "Tail / P90 (90th pct)"))
+
+ggplot(combo_long, aes(x = reorder(event_combo, minutes), y = minutes, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(aes(label = paste0(minutes, "m")), position = position_dodge(width = 0.7), hjust = -0.15, size = 3.2) +
+  coord_flip() +
+  expand_limits(y = max(combo_long$minutes) * 1.18) +
+  labs(
+    title = "Route 10 Delay by Event Type & Overlap Combination",
+    subtitle = "Filtered to [-15, 60] min; groups with >= 100 stops",
+    x = NULL,
+    y = "Delay (Minutes, + = Late)",
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 12)
+```
+```{r}
+# List weather-by-event quantiles and break down snowy event dates.
+con <- dbConnect(duckdb())
+
+dbGetQuery(con, sprintf("
+  WITH norm AS (
+    SELECT
+      CASE
+        WHEN snowfall > 0      THEN 'Snow'
+        WHEN precipitation > 0 THEN 'Rain / Precip'
+        ELSE 'Dry / Clear'
+      END AS wx_group,
+      COALESCE(is_event_window, FALSE) AS is_ev,
+      -adherence / 60.0 AS delay_min
+    FROM read_parquet('%s')
+    WHERE adherence IS NOT NULL
+      AND (-adherence / 60.0) BETWEEN -15 AND 60
+  )
+  SELECT
+    wx_group,
+    CASE WHEN is_ev THEN 'Event Window' ELSE 'No Event' END AS window_status,
+    COUNT(*)                                          AS n_stops,
+    ROUND(MEDIAN(delay_min), 2)                       AS p50_min,
+    ROUND(QUANTILE_CONT(delay_min, 0.90), 2)          AS p90_min,
+    ROUND(QUANTILE_CONT(delay_min, 0.95), 2)          AS p95_min
+  FROM norm
+  GROUP BY 1, 2
+  ORDER BY wx_group, window_status
+", apc_path))
+
+dbGetQuery(con, sprintf("
+  SELECT
+    date,
+    active_event_types,
+    active_events,
+    COUNT(*)                                          AS n_stops,
+    ROUND(MEDIAN(-adherence / 60.0), 2)               AS p50_min,
+    ROUND(QUANTILE_CONT(-adherence / 60.0, 0.90), 2)  AS p90_min,
+    ROUND(AVG(snowfall), 2)                           AS avg_snowfall
+  FROM read_parquet('%s')
+  WHERE COALESCE(is_event_window, FALSE) = TRUE
+    AND snowfall > 0
+    AND adherence IS NOT NULL
+    AND (-adherence / 60.0) BETWEEN -15 AND 60
+  GROUP BY date, active_event_types, active_events
+  ORDER BY n_stops DESC
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+# Compute P50, P90, and P95 by event combination and plot them side by side.
+con <- dbConnect(duckdb())
+
+tail_events <- dbGetQuery(con, sprintf("
+  WITH base AS (
+    SELECT
+      row_number() OVER () AS row_id,
+      -adherence / 60.0 AS delay_min,
+      COALESCE(is_event_window, FALSE) AS is_ev,
+      CAST(active_event_types AS VARCHAR) AS raw_types
+    FROM read_parquet('%s')
+    WHERE adherence IS NOT NULL
+      AND (-adherence / 60.0) BETWEEN -15 AND 60
+  ),
+  split_tokens AS (
+    SELECT b.row_id, b.delay_min, b.is_ev, TRIM(t.token) AS tok
+    FROM base b
+    LEFT JOIN UNNEST(string_split(COALESCE(b.raw_types, ''), ',')) AS t(token)
+      ON b.is_ev = TRUE
+  ),
+  canon AS (
+    SELECT
+      row_id,
+      MAX(delay_min) AS delay_min,
+      CASE
+        WHEN MAX(CAST(is_ev AS INTEGER)) = 0 THEN 'No Event (Baseline)'
+        ELSE COALESCE(
+          NULLIF(string_agg(DISTINCT NULLIF(tok, ''), ', ' ORDER BY NULLIF(tok, '')), ''),
+          'Unlabeled Event'
+        )
+      END AS event_combo
+    FROM split_tokens
+    GROUP BY row_id
+  )
+  SELECT
+    event_combo,
+    COUNT(*)                                  AS n_stops,
+    ROUND(MEDIAN(delay_min), 2)               AS P50,
+    ROUND(QUANTILE_CONT(delay_min, 0.90), 2)  AS P90,
+    ROUND(QUANTILE_CONT(delay_min, 0.95), 2)  AS P95
+  FROM canon
+  GROUP BY event_combo
+  HAVING COUNT(*) >= 100
+  ORDER BY P90 DESC
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+
+tail_long <- tail_events |>
+  pivot_longer(cols = c(P50, P90, P95), names_to = "percentile", values_to = "minutes") |>
+  mutate(percentile = factor(percentile, levels = c("P50", "P90", "P95")))
+
+ggplot(tail_long, aes(x = reorder(event_combo, minutes), y = minutes, fill = percentile)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
+  coord_flip() +
+  expand_limits(y = max(tail_long$minutes) * 1.12) +
+  labs(
+    title = "Route 10 Delay Quantiles (P50, P90, P95) by Event Combination",
+    subtitle = "Filtered to [-15, 60] min; combinations with >= 100 stops",
+    x = NULL,
+    y = "Delay (Minutes, + = Late)",
+    fill = "Quantile"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title.position = "plot",
+    plot.margin = margin(t = 10, r = 20, b = 10, l = 10)
+  )
+```
+```{r}
+# Break down P50, P90, P95, and share of >=15m delays by event combination and direction.
+con <- dbConnect(duckdb())
+
+dbGetQuery(con, sprintf("
+  WITH base AS (
+    SELECT
+      row_number() OVER () AS row_id,
+      dir,
+      -adherence / 60.0 AS delay_min,
+      COALESCE(is_event_window, FALSE) AS is_ev,
+      CAST(active_event_types AS VARCHAR) AS raw_types
+    FROM read_parquet('%s')
+    WHERE adherence IS NOT NULL
+      AND (-adherence / 60.0) BETWEEN -15 AND 60
+      AND dir IS NOT NULL
+  ),
+  split_tokens AS (
+    SELECT b.row_id, b.dir, b.delay_min, b.is_ev, TRIM(t.token) AS tok
+    FROM base b
+    LEFT JOIN UNNEST(string_split(COALESCE(b.raw_types, ''), ',')) AS t(token)
+      ON b.is_ev = TRUE
+  ),
+  canon AS (
+    SELECT
+      row_id,
+      MAX(dir) AS dir,
+      MAX(delay_min) AS delay_min,
+      CASE
+        WHEN MAX(CAST(is_ev AS INTEGER)) = 0 THEN 'No Event (Baseline)'
+        ELSE COALESCE(
+          NULLIF(string_agg(DISTINCT NULLIF(tok, ''), ', ' ORDER BY NULLIF(tok, '')), ''),
+          'Unlabeled Event'
+        )
+      END AS event_combo
+    FROM split_tokens
+    GROUP BY row_id
+  )
+  SELECT
+    event_combo,
+    dir,
+    COUNT(*)                                                                AS n_stops,
+    ROUND(MEDIAN(delay_min), 2)                                              AS p50_min,
+    ROUND(QUANTILE_CONT(delay_min, 0.90), 2)                                  AS p90_min,
+    ROUND(QUANTILE_CONT(delay_min, 0.95), 2)                                  AS p95_min,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE delay_min >= 15) / COUNT(*), 1)      AS pct_ge_15m
+  FROM canon
+  GROUP BY event_combo, dir
+  HAVING COUNT(*) >= 50
+  ORDER BY p95_min DESC
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+```
+```{r}
+# Check severe (>=15m) event delays by direction, clock hour, and relative trip progress.
+con <- dbConnect(duckdb())
+
+dbGetQuery(con, sprintf("
+  WITH parsed AS (
+    SELECT
+      dir,
+      stop,
+      stop_seq,
+      MAX(stop_seq) OVER (PARTITION BY date, trip) AS max_seq_trip,
+      COALESCE(
+        NULLIF(TRIM(CAST(act_arrive AS VARCHAR)), ''),
+        NULLIF(TRIM(CAST(sched_time AS VARCHAR)), '')
+      ) AS time_str,
+      CAST(apc_ts AS TIMESTAMP) AS apc_timestamp,
+      -adherence / 60.0 AS delay_min
+    FROM read_parquet('%s')
+    WHERE COALESCE(is_event_window, FALSE) = TRUE
+      AND adherence IS NOT NULL
+      AND (-adherence / 60.0) BETWEEN 15 AND 60
+  ),
+  enriched AS (
+    SELECT
+      dir,
+      CASE
+        WHEN regexp_matches(time_str, '^[0-9]{1,2}:[0-9]{2}')
+          THEN CAST(split_part(time_str, ':', 1) AS INTEGER) %% 24
+        ELSE EXTRACT(HOUR FROM apc_timestamp)
+      END AS clock_hour,
+      CASE
+        WHEN max_seq_trip > 0 THEN ROUND(1.0 * stop_seq / max_seq_trip, 2)
+        ELSE NULL
+      END AS trip_progress,
+      delay_min
+    FROM parsed
+  )
+  SELECT
+    dir,
+    clock_hour,
+    COUNT(*) AS n_ge_15m,
+    ROUND(MEDIAN(delay_min), 2) AS med_delay_min,
+    ROUND(MEDIAN(trip_progress), 2) AS med_trip_progress
+  FROM enriched
+  WHERE clock_hour IS NOT NULL
+  GROUP BY dir, clock_hour
+  HAVING COUNT(*) >= 50
+  ORDER BY n_ge_15m DESC
+  LIMIT 20
+", apc_path))
+
+dbDisconnect(con, shutdown = TRUE)
+```
+
+```{r}
+# Print scheduled Vikings games with day of week, start hour, and venue from the schedule file.
+sports_path <- find_clean_file("sports_schedule.csv")
+message("Reading: ", sports_path)
+
+read_csv(sports_path, show_col_types = FALSE) |>
+  mutate(
+    start_dt = ymd_hms(game_start_ct, tz = "America/Chicago"),
+    dow      = wday(start_dt, label = TRUE, abbr = FALSE),
+    hr_ct    = hour(start_dt)
+  ) |>
+  filter(team == "Vikings") |>
+  select(team, game_start_ct, dow, hr_ct, venue) |>
+  print(n = Inf)
+```
+#AI Statement
+# Gemini helped find some questions that we should explore, and witht he google drive routing.
