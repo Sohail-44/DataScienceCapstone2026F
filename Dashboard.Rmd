@@ -1,5 +1,6 @@
 ```{r}
 library(shiny)
+library(bslib)
 library(DBI)
 library(duckdb)
 library(dplyr)
@@ -18,39 +19,33 @@ if (!file.exists(apc_path)) {
 
 hr_levels <- c(5:23, 0)
 hr_in_sql <- "hr IN (5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,0)"
+hr_expr   <- "COALESCE(CAST(split_part(COALESCE(NULLIF(TRIM(act_arrive), ''), TRIM(sched_time)), ':', 1) AS INT) % 24, EXTRACT(HOUR FROM apc_ts))"
 
 corridor_sql <- "CASE
-  WHEN TRIM(pattern) IN ('LMRLNOT100','NOT1LMRL00') THEN 'Northtown — Direct (48-56 stops)'
-  WHEN TRIM(pattern) IN ('LMRLNOT111','NOT1LMRL51') THEN 'Northtown — Extended Loop (59-67 stops)'
-  WHEN TRIM(pattern) IN ('LMRL53TA12','53TALMRL00','LMRL53TA00','7SNI53TA00','53TA7SNI00') THEN '53rd Ave NE Short-Turn (36-45 stops)'
+  WHEN TRIM(pattern) IN ('LMRLNOT100', 'NOT1LMRL00') THEN 'Northtown - Direct (48-56 stops)'
+  WHEN TRIM(pattern) IN ('LMRLNOT111', 'NOT1LMRL51') THEN 'Northtown - Extended Loop (59-67 stops)'
+  WHEN TRIM(pattern) IN ('LMRL53TA12', '53TALMRL00', 'LMRL53TA00', '7SNI53TA00', '53TA7SNI00') THEN '53rd Ave NE Short-Turn (36-45 stops)'
   WHEN TRIM(pattern) LIKE '%41CE%' OR TRIM(pattern) LIKE '%50CE%' THEN 'Columbia Heights / Central Short-Turn'
   WHEN TRIM(pattern) LIKE '%22QA%' THEN 'Edison High School Trip'
-  ELSE 'Other Short-Turn' END"
+  ELSE 'Other Short-Turn'
+END"
 
-ev_text_sql <- "LOWER(CONCAT_WS(' ',
-  COALESCE(active_event_types, ''),
-  COALESCE(active_venues, ''),
-  COALESCE(active_events, '')
-))"
-
+ev_text <- "LOWER(CONCAT_WS(' ', COALESCE(active_event_types, ''), COALESCE(active_venues, ''), COALESCE(active_events, '')))"
 ev_cat_sql <- sprintf("CASE
   WHEN NOT COALESCE(is_event_window, FALSE) THEN 'No Event (Baseline)'
-  WHEN strpos(%s, 'vikings') > 0 THEN 'Vikings (Excluded)'
-  WHEN EXTRACT(MONTH FROM apc_ts) IN (1,2,3,4,5,10,11,12)
-       AND strpos(%s, 'timberwolves') > 0 THEN 'Timberwolves'
-  WHEN EXTRACT(MONTH FROM apc_ts) BETWEEN 3 AND 10
-       AND strpos(%s, 'twins') > 0 THEN 'Twins'
-  WHEN TRIM(%s) <> '' THEN 'Concerts'
+  -- Excluded Vikings due to small sample size
+  WHEN strpos(%1$s, 'vikings') > 0 THEN 'Vikings (Excluded)'
+  WHEN EXTRACT(MONTH FROM apc_ts) IN (1,2,3,4,5,10,11,12) AND strpos(%1$s, 'timberwolves') > 0 THEN 'Timberwolves'
+  WHEN EXTRACT(MONTH FROM apc_ts) BETWEEN 3 AND 10 AND strpos(%1$s, 'twins') > 0 THEN 'Twins'
+  WHEN TRIM(%1$s) <> '' THEN 'Concerts'
   ELSE 'Event Window (Other)'
-END", ev_text_sql, ev_text_sql, ev_text_sql, ev_text_sql)
+END", ev_text)
 
 con0 <- dbConnect(duckdb())
 months <- dbGetQuery(con0, sprintf(
   "SELECT strftime(apc_ts, '%%Y-%%m') AS ym, COUNT(*) AS n
    FROM read_parquet('%s')
-   WHERE apc_ts IS NOT NULL
-     AND strftime(apc_ts, '%%Y-%%m') <> '2026-12'
-     AND (%s) <> 'Vikings (Excluded)'
+   WHERE apc_ts IS NOT NULL AND strftime(apc_ts, '%%Y-%%m') <> '2026-12' AND (%s) <> 'Vikings (Excluded)'
    GROUP BY 1 ORDER BY 1",
   apc_path, ev_cat_sql
 ))
@@ -58,71 +53,198 @@ dbDisconnect(con0, shutdown = TRUE)
 
 corridors <- c(
   "All Corridors" = "ALL",
-  "Northtown — Extended Loop (59-67 stops)" = "Northtown — Extended Loop (59-67 stops)",
-  "Northtown — Direct (48-56 stops)" = "Northtown — Direct (48-56 stops)",
-  "53rd Ave NE Short-Turn (36-45 stops)" = "53rd Ave NE Short-Turn (36-45 stops)",
-  "Columbia Heights / Central Short-Turn" = "Columbia Heights / Central Short-Turn",
-  "Edison High School Trip" = "Edison High School Trip",
-  "Other Short-Turn" = "Other Short-Turn"
+  "Northtown - Extended Loop (59-67 stops)", "Northtown - Direct (48-56 stops)",
+  "53rd Ave NE Short-Turn (36-45 stops)", "Columbia Heights / Central Short-Turn",
+  "Edison High School Trip", "Other Short-Turn"
 )
 month_opts <- c("All Months" = "ALL", setNames(months$ym, paste0(months$ym, " (", months$n, ")")))
-ev_opts    <- c("All Stops" = "ALL", "All Events" = "ANY_EVENT", "No Event (Baseline)" = "No Event (Baseline)", "Timberwolves", "Twins", "Concerts")
+ev_opts    <- c("All Stops" = "ALL", "All Events" = "ANY_EVENT", "No Event (Baseline)", "Timberwolves", "Twins", "Concerts")
 
 dir_cols   <- c("Northbound" = "#D95F02", "Southbound" = "#1B9E77")
 ev_cols    <- c("No Event (Baseline)" = "#636EFA", "Timberwolves" = "#EF553B", "Twins" = "#00CC96", "Concerts" = "#AB63FA", "Event Window (Other)" = "#FFA15A")
 lever_cols <- c("Stop Consolidation" = "#E41A1C", "Signal Priority" = "#377EB8", "Schedule Runtime" = "#FF7F00", "Monitor" = "#4DAF4A")
 
-q_str <- function(x) paste0("'", gsub("'", "''", x), "'")
+sql_quote <- function(x) paste0("'", gsub("'", "''", x), "'")
 
-ui <- fluidPage(
-  titlePanel("Route 10 Delay & Bottleneck Explorer"),
-  sidebarLayout(
-    sidebarPanel(
-      width = 3,
-      selectInput("dir", "Direction", c("Northbound" = "N", "Southbound" = "S", "Both" = "BOTH"), "N"),
-      selectInput("corridor", "Corridor", corridors, "ALL"),
-      selectInput("month", "Month", month_opts, "ALL"),
-      selectInput("ev", "Events", ev_opts, "ALL"),
-      selectInput("day_type", "Day Type", c("All Days" = "ALL", "Weekdays" = "WEEKDAY", "Weekends" = "WEEKEND"), "ALL"),
-      selectInput("time_win", "Time Window", c(
-        "All Hours" = "ALL", "Early (5)" = "EARLY", "AM Peak (6-9)" = "AM",
-        "Midday (10-14)" = "MIDDAY", "PM Rush (15-18)" = "PM_RUSH", "Evening / Late (19-0)" = "EVE_LATE"
-      ), "ALL")
-    ),
-    mainPanel(
-      width = 9,
-      verbatimTextOutput("summary_txt"),
-      tabsetPanel(
-        tabPanel("External vs. Internal",
-          radioButtons("rq1_mode", "View", c("Regimes" = "regimes", "Temp Bands" = "temp", "Monthly" = "monthly"), inline = TRUE),
-          plotlyOutput("rq1_primary", height = "340px"),
-          radioButtons("rq1_ev_view", "Events View", c("Hourly Pooled" = "pooled_hr", "By Event Type" = "by_type"), inline = TRUE),
-          plotlyOutput("rq1_events", height = "280px")
+add_levers <- function(df) {
+  df |>
+    group_by(dir) |>
+    arrange(stop_seq, site_id, .by_group = TRUE) |>
+    mutate(
+      sp_ft = round(pmin(
+        sqrt(((lat - lag(lat)) * 364000)^2 + ((lng - lag(lng)) * 257000)^2),
+        sqrt(((lead(lat) - lat) * 364000)^2 + ((lead(lng) - lng) * 257000)^2),
+        na.rm = TRUE
+      )),
+      lever = factor(case_when(
+        pax < 1 & !is.na(sp_ft) & sp_ft <= 800 & p90 >= 6 ~ "Stop Consolidation",
+        pax >= 1 & pax < 2.5 & p90 >= 8 ~ "Signal Priority",
+        p50 >= 3.5 ~ "Schedule Runtime",
+        TRUE ~ "Monitor"
+      ), levels = names(lever_cols))
+    ) |>
+    ungroup()
+}
+
+plot_lines <- function(d, color_col, pal = NULL, legend_pos = "right") {
+  p <- ggplot(d, aes(hr_fac, val, color = .data[[color_col]], group = .data[[color_col]])) +
+    geom_line(linewidth = 0.9) + geom_point(size = 1.9) +
+    labs(x = "Hour", y = "Median Delay (min)", color = NULL) +
+    theme_minimal(base_size = 11) + theme(legend.position = legend_pos)
+  if (!is.null(pal)) p <- p + scale_color_manual(values = pal, drop = FALSE)
+  p
+}
+
+plot_quantiles <- function(d, y_col, pal = NULL, facet_dir = FALSE) {
+  p <- ggplot(d, aes(y = .data[[y_col]])) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray55") +
+    geom_segment(aes(x = q10, xend = q90, yend = .data[[y_col]]), linewidth = 0.8) +
+    geom_segment(aes(x = q25, xend = q75, yend = .data[[y_col]], color = .data[[y_col]]), linewidth = 4) +
+    geom_point(aes(x = q50), size = 2.2) +
+    labs(x = "Delay (min)", y = NULL) +
+    theme_minimal(base_size = 11) + theme(legend.position = "none")
+  if (!is.null(pal)) p <- p + scale_color_manual(values = pal, drop = FALSE)
+  if (facet_dir) p <- p + facet_grid(dir_label ~ .)
+  p
+}
+
+plot_lever_bars <- function(d, title = NULL) {
+  d <- d |>
+    arrange(desc(p50)) |>
+    slice_head(n = 15) |>
+    mutate(
+      lbl_txt = paste0(ifelse(dir == "N", "NB", "SB"), " #", stop_seq, " ", substr(stop, 1, 24)),
+      lbl = factor(lbl_txt, levels = rev(lbl_txt))
+    )
+  ggplot(d, aes(y = lbl)) +
+    geom_col(aes(x = p50, fill = lever), width = 0.68) +
+    geom_point(aes(x = p90, shape = "P90 (90th pct)"), color = "#111111", size = 2.4) +
+    scale_fill_manual(values = lever_cols, drop = FALSE) +
+    scale_shape_manual(name = NULL, values = c("P90 (90th pct)" = 16)) +
+    labs(title = title, x = "Minutes (+ = Late)", y = NULL, fill = "Lever") +
+    guides(fill = guide_legend(nrow = 2, byrow = TRUE, order = 1), shape = guide_legend(order = 2)) +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.y = element_text(size = 9.5), legend.position = "bottom", legend.box = "vertical", plot.margin = margin(8, 16, 8, 8))
+}
+
+stop_agg_sql <- "SELECT dir, dir_label, site_id, ANY_VALUE(stop) AS stop,
+  CAST(ROUND(MEDIAN(stop_seq)) AS INT) AS stop_seq, MEDIAN(lat) AS lat, MEDIAN(lng) AS lng,
+  COUNT(*) AS n, ROUND(MEDIAN(delay_min), 2) AS p50,
+  ROUND(QUANTILE_CONT(delay_min, 0.9), 2) AS p90, ROUND(AVG(pax), 2) AS pax"
+
+q_cols_sql <- "COUNT(*) AS n, ROUND(QUANTILE_CONT(delay_min, 0.1), 2) AS q10,
+  ROUND(QUANTILE_CONT(delay_min, 0.25), 2) AS q25, ROUND(MEDIAN(delay_min), 2) AS q50,
+  ROUND(QUANTILE_CONT(delay_min, 0.75), 2) AS q75, ROUND(QUANTILE_CONT(delay_min, 0.9), 2) AS q90"
+
+explorer_ui <- sidebarLayout(
+  sidebarPanel(
+    width = 3,
+    selectInput("dir", "Direction", c("Northbound" = "N", "Southbound" = "S", "Both" = "BOTH"), "N"),
+    selectInput("corridor", "Corridor", corridors, "ALL"),
+    selectInput("month", "Month", month_opts, "ALL"),
+    selectInput("ev", "Events", ev_opts, "ALL"),
+    selectInput("day_type", "Day Type", c("All Days" = "ALL", "Weekdays" = "WEEKDAY", "Weekends" = "WEEKEND"), "ALL"),
+    selectInput("time_win", "Time Window", c("All Hours" = "ALL", "Early (5)" = "EARLY", "AM Peak (6-9)" = "AM",
+      "Midday (10-14)" = "MIDDAY", "PM Rush (15-18)" = "PM_RUSH", "Evening / Late (19-0)" = "EVE_LATE"), "ALL"),
+    hr(),
+    selectInput("delay_status", "Trips Included", c("All Trips" = "ALL", "2+ Minutes Late" = "LATE_2"), "ALL")
+  ),
+  mainPanel(
+    width = 9,
+    verbatimTextOutput("summary_txt"),
+    tabsetPanel(
+      tabPanel("External vs. Internal",
+        radioButtons("rq1_mode", "View", c("Regimes" = "regimes", "Temp Bands" = "temp", "Monthly" = "monthly"), inline = TRUE),
+        plotlyOutput("rq1_primary", height = "340px"),
+        radioButtons("rq1_ev_view", "Events View", c("Hourly Pooled" = "pooled_hr", "By Event Type" = "by_type"), inline = TRUE),
+        plotlyOutput("rq1_events", height = "280px")
+      ),
+      tabPanel("Hotspots",
+        plotlyOutput("rq2_step_gain", height = "440px"),
+        uiOutput("clicked_stop_ui")
+      ),
+      tabPanel("Planning & Map",
+        fluidRow(
+          column(4, selectInput("start_status", "Trip Start Status (1st Stop)", c("All Trips" = "ALL", "Started Late (2+ min)" = "LATE_2"), "ALL")),
+          column(4, selectInput("step_sign", "Step Delay Filter", c("All Steps" = "ALL", "Added Delay (> 0 min)" = "POS", "Recovered Time (< 0 min)" = "NEG"), "ALL")),
+          column(4, radioButtons("map_color_mode", "Color Map By", c("Lever" = "lever", "Median Delay" = "metric", "Step Delay (Δ)" = "step"), "lever", inline = TRUE))
         ),
-        tabPanel("Hotspots",
-          plotlyOutput("rq2_step_gain", height = "440px"),
-          uiOutput("clicked_stop_ui")
+        fluidRow(
+          column(8, plotOutput("rq3_levers", height = "480px")),
+          column(4, leafletOutput("rq3_map", height = "480px"))
         ),
-        tabPanel("Planning & Map",
-          fluidRow(
-            column(8, plotOutput("rq3_levers", height = "480px")),
-            column(4,
-              radioButtons("map_color_mode", "Color By", c("Lever" = "lever", "Median Delay" = "metric"), inline = TRUE),
-              leafletOutput("rq3_map", height = "430px")
-            )
-          ),
-          downloadButton("download_levers_csv", "Download CSV"),
-          div(style = "overflow-x: auto;", tableOutput("rq3_lever_table"))
-        ),
-        tabPanel("Direction & Day",
-          radioButtons("rq4_mode", "Hourly View", c("NB vs SB" = "curves", "NB - SB Spread" = "spread", "Weekday vs Weekend" = "wd_we"), inline = TRUE),
-          plotlyOutput("rq4_hourly", height = "300px"),
-          radioButtons("rq4_pair_scope", "Pairs", c("Top 10" = "top10", "All Pairs" = "all"), inline = TRUE),
-          plotlyOutput("rq4_paired", height = "340px")
-        )
+        downloadButton("download_levers_csv", "Download CSV", class = "btn-sm btn-outline-primary mb-2"),
+        div(style = "overflow-x: auto;", tableOutput("rq3_lever_table"))
+      ),
+      tabPanel("Direction & Day",
+        radioButtons("rq4_mode", "Hourly View", c("NB vs SB" = "curves", "NB - SB Spread" = "spread", "Weekday vs Weekend" = "wd_we"), inline = TRUE),
+        plotlyOutput("rq4_hourly", height = "300px"),
+        radioButtons("rq4_pair_scope", "Pairs", c("Top 10" = "top10", "All Pairs" = "all"), inline = TRUE),
+        plotlyOutput("rq4_paired", height = "340px")
       )
     )
   )
+)
+
+fig_box <- function(id, h, cap) {
+  tags$figure(
+    style = "margin:1.25rem 0; padding:0.75rem; background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px;",
+    plotOutput(id, height = h),
+    tags$figcaption(cap, style = "font-size:0.85rem; color:#475569; margin-top:0.5rem;")
+  )
+}
+
+narrative_ui <- tags$article(
+  style = "max-width:860px; margin:2rem auto 4rem; padding:2.25rem 2.5rem; background:#fff; border:1px solid #e2e8f0; border-radius:8px; line-height:1.7; color:#1e293b;",
+  tags$header(
+    style = "border-bottom:1px solid #e2e8f0; padding-bottom:1.25rem; margin-bottom:1.75rem;",
+    tags$h1("Diagnosing Route 10 Bus Delays: External Shocks vs. Chronic Hotspots", style = "margin-bottom:0.35rem; font-weight:700;"),
+    tags$p("Stop-level delay analysis of Metro Transit Route 10 (Jan 1 - Nov 30, 2026)", style = "color:#475569; font-size:1.05rem; margin-bottom:0.75rem;"),
+    tags$p(tags$strong("Group:"), " Dooley Kim and Sohail Mohamed Khan | ", tags$strong("Advisors:"), " Michaela Ahern and Jeremy Hop", style = "margin-bottom:0; font-size:0.95rem;")
+  ),
+  tags$section(
+    tags$h2("1. Project Overview", style = "font-size:1.35rem;"),
+    tags$p("We analyzed Metro Transit Route 10 from downtown Minneapolis (Leamington Ramp / Nicollet Mall) north through Northeast Minneapolis, Columbia Heights, and Fridley to Northtown Transit Center. Instead of just predicting how late a bus will be, we split one-off external disruptions (snow, rain, concerts, and Timberwolves/Twins games, excluding Vikings games) from recurring stop bottlenecks, dwell time, and schedule issues.")
+  ),
+  tags$section(
+    tags$h2("2. Research Questions", style = "font-size:1.35rem;"),
+    tags$ol(
+      tags$li(tags$strong("External vs. Internal (RQ1):"), " Which hours, days, months, and directions run latest, and how much comes from external shocks vs. internal factors?"),
+      tags$li(tags$strong("Hotspots & Late Starts (RQ2/RQ3):"), " Which stops consistently add delay, and how do all trips compare to trips that started 2+ minutes late?"),
+      tags$li(tags$strong("Planning:"), " Where would schedule runtime, signal priority, stop consolidation, or operational tweaks help most?")
+    ),
+    tags$p(tags$strong("Advisors:"), " Michaela Ahern flagged duplicates in raw GTFS pulls (~20M rows/month) and helped us get official Metro Transit stop-level records. Jeremy Hop explained how operations handle games and bunching with staged buses, which shaped our focus on dwell time per rider and planning levers.")
+  ),
+  tags$section(
+    tags$h2("3. Data & Cleaning", style = "font-size:1.35rem;"),
+    tags$p("We joined official Metro Transit stop-level records (Jan 1 - Nov 30, 2026; 55,752 trips; file SD-20261117A) with Twin Cities event schedules and Open-Meteo hourly weather in DuckDB/Parquet."),
+    tags$ul(
+      tags$li(tags$strong("Bad rows:"), " Dropped _schedBasedVehicle placeholders (~7.6%), deduplicated repeated polls, and excluded delays beyond +/-30 minutes (~91% kept)."),
+      tags$li(tags$strong("Types & tags:"), " Cast vehicle IDs to strings, parsed America/Chicago timestamps, split schedule periods when >=5% of weekday times changed, and fixed a bug marking 2.3M regular stops as time points."),
+      tags$li(tags$strong("Joins:"), " Excluded Vikings games, deduplicated multi-act concerts on the same venue/date, matched venues with Haversine distance, and left-joined hourly weather on clock_hour.")
+    )
+  ),
+  tags$section(
+    tags$h2("4. Key Findings", style = "font-size:1.35rem;"),
+    tags$p("Weekday evenings and Fridays (7 PM to midnight) average about 5 minutes late vs. ~2 minutes early morning. Across 2026, weekday lateness rises from ~2.2 min in January to ~4.0 min in August through October. Internally, incoming lateness (+0.49 min at the last stop per minute late at the first stop, snowballing past ~6 min) and dwell time (~10 s with zero riders, +20 s for the first rider, 4-7 s per additional rider) outweigh weather and event differences (~2.3 min baseline vs. ~2.5-2.9 min on event days)."),
+    fig_box("nar_fig_hourly", "280px", "Figure 1: Hourly median delay by direction across Jan-Nov 2026 (Northbound vs. Southbound)."),
+    fig_box("nar_fig_events", "250px", "Figure 2: Delay distribution (median dot, IQR bar, P10-P90 whisker) by event category (Vikings excluded)."),
+    fig_box("nar_fig_levers", "380px", "Figure 3: Top 15 Northbound and Southbound stops by median delay across all trips (Jan-Nov 2026), colored by lever."),
+    tags$p("In date-grouped 5-fold CV for last-stop lateness, the Random Forest gets R² = 0.51 and MAE = 2.92 min (RMSE = 4.02 min), ahead of LASSO (R² = 0.36, MAE = 3.44 min, RMSE = 4.60 min) and a mean baseline (MAE = 4.43 min, RMSE = 5.73 min).")
+  ),
+  tags$section(
+    tags$h2("5. Limitations, Contributions & AI Statement", style = "font-size:1.35rem;"),
+    tags$p("We lack continuous traffic-speed, signal-timing, and door-open logs (~49% of variance is unexplained). The 2026 sample only covers one route in a mild winter, APC counts are estimates, delays past +/-30 min are excluded, and branching makes stop sequences dense."),
+    tags$p(tags$strong("Contributions:"), " Sohail Mohamed Khan led cleaning, decomposition, and modeling. Dooley Kim led weather/event integration, plots, the Shiny dashboard, and the narrative."),
+    tags$p(tags$strong("AI Statement:"), " Gemini was used to help refine visualizations, clean up repetitive code, and streamline the dashboard. All analytical decisions and interpretations are our own.")
+  )
+)
+
+ui <- page_navbar(
+  title = "Route 10 Delay Analysis",
+  theme = bs_theme(version = 5, bootswatch = "flatly", primary = "#0053A0", secondary = "#ED1B2E"),
+  nav_panel("Explorer", explorer_ui),
+  nav_panel("Narrative", narrative_ui)
 )
 
 server <- function(input, output, session) {
@@ -130,123 +252,83 @@ server <- function(input, output, session) {
   dbExecute(con, sprintf("CREATE OR REPLACE TEMP VIEW r10 AS SELECT * FROM read_parquet('%s')", apc_path))
   onSessionEnded(function() try(dbDisconnect(con, shutdown = TRUE), silent = TRUE))
 
-  get_cte <- function(use_ev = TRUE, use_day = TRUE) {
-    cor_w <- if (input$corridor == "ALL") "1=1" else paste0("(", corridor_sql, ") = ", q_str(input$corridor))
-    dir_w <- if (input$dir == "BOTH") "dir IN ('N','S')" else paste0("dir = ", q_str(input$dir))
-    mo_w  <- if (input$month == "ALL") "strftime(apc_ts, '%Y-%m') <> '2026-12'"
-             else paste0("strftime(apc_ts, '%Y-%m') = ", q_str(input$month))
-    day_w <- if (!use_day) "1=1" else switch(input$day_type,
-      "WEEKDAY" = "EXTRACT(DOW FROM apc_ts) BETWEEN 1 AND 5",
-      "WEEKEND" = "EXTRACT(DOW FROM apc_ts) IN (0,6)", "1=1")
-    ev_w  <- if (!use_ev || input$ev == "ALL") "1=1"
-             else if (input$ev == "ANY_EVENT") paste0("(", ev_cat_sql, ") <> 'No Event (Baseline)'")
-             else paste0("(", ev_cat_sql, ") = ", q_str(input$ev))
-    hr_s  <- "COALESCE(CAST(split_part(COALESCE(NULLIF(TRIM(act_arrive),''), TRIM(sched_time)), ':', 1) AS INT) % 24, EXTRACT(HOUR FROM apc_ts))"
-    win_w <- switch(input$time_win,
-      "EARLY"    = paste0("(", hr_s, ") = 5"),
-      "AM"       = paste0("(", hr_s, ") BETWEEN 6 AND 9"),
-      "MIDDAY"   = paste0("(", hr_s, ") BETWEEN 10 AND 14"),
-      "PM_RUSH"  = paste0("(", hr_s, ") BETWEEN 15 AND 18"),
-      "EVE_LATE" = paste0("((", hr_s, ") BETWEEN 19 AND 23 OR (", hr_s, ") = 0)"),
-      "1=1"
-    )
-
+  build_cte <- function(use_ev = TRUE, use_day = TRUE, unfiltered = FALSE) {
+    if (unfiltered) {
+      where_sql <- "strftime(apc_ts, '%Y-%m') <> '2026-12'"
+    } else {
+      cor_w <- if (input$corridor == "ALL") "1=1" else paste0("(", corridor_sql, ") = ", sql_quote(input$corridor))
+      dir_w <- if (input$dir == "BOTH") "dir IN ('N','S')" else paste0("dir = ", sql_quote(input$dir))
+      mo_w  <- if (input$month == "ALL") "strftime(apc_ts, '%Y-%m') <> '2026-12'" else paste0("strftime(apc_ts, '%Y-%m') = ", sql_quote(input$month))
+      day_w <- if (!use_day) "1=1" else switch(input$day_type, "WEEKDAY" = "EXTRACT(DOW FROM apc_ts) BETWEEN 1 AND 5", "WEEKEND" = "EXTRACT(DOW FROM apc_ts) IN (0,6)", "1=1")
+      ev_w  <- if (!use_ev || input$ev == "ALL") "1=1" else if (input$ev == "ANY_EVENT") paste0("(", ev_cat_sql, ") <> 'No Event (Baseline)'") else paste0("(", ev_cat_sql, ") = ", sql_quote(input$ev))
+      win_w <- switch(input$time_win, "EARLY" = paste0("(", hr_expr, ") = 5"), "AM" = paste0("(", hr_expr, ") BETWEEN 6 AND 9"),
+                      "MIDDAY" = paste0("(", hr_expr, ") BETWEEN 10 AND 14"), "PM_RUSH" = paste0("(", hr_expr, ") BETWEEN 15 AND 18"),
+                      "EVE_LATE" = paste0("((", hr_expr, ") BETWEEN 19 AND 23 OR (", hr_expr, ") = 0)"), "1=1")
+      st_w  <- if (input$delay_status == "LATE_2") "(-CAST(adherence AS DOUBLE) / 60.0) >= 2" else "1=1"
+      where_sql <- paste(cor_w, dir_w, mo_w, day_w, ev_w, win_w, st_w, sep = " AND ")
+    }
     sprintf("WITH filtered_r10 AS (
-      SELECT date AS trip_date, trip AS trip_id, site_id,
-        dir, CASE WHEN dir = 'N' THEN 'Northbound' ELSE 'Southbound' END AS dir_label,
+      SELECT date AS trip_date, trip AS trip_id, site_id, dir,
+        CASE WHEN dir = 'N' THEN 'Northbound' ELSE 'Southbound' END AS dir_label,
         CASE WHEN EXTRACT(DOW FROM apc_ts) BETWEEN 1 AND 5 THEN 'Weekday' ELSE 'Weekend' END AS day_kind,
-        TRIM(pattern) AS pattern_id, stop_seq, stop,
-        lat_deg AS lat, lng_deg AS lng,
+        TRIM(pattern) AS pattern_id, stop_seq, stop, lat_deg AS lat, lng_deg AS lng,
         COALESCE(is_event_window, FALSE) AS ev_flag, (%s) AS ev_cat,
         strftime(apc_ts, '%%Y-%%m') AS ym, temperature_2m AS temp_f,
-        CASE WHEN temperature_2m IS NULL THEN 'Unknown'
-             WHEN temperature_2m < 32 THEN 'Freezing (<32)'
-             WHEN temperature_2m < 50 THEN 'Cold (32-49)'
-             WHEN temperature_2m < 70 THEN 'Mild (50-69)' ELSE 'Warm (70+)' END AS temp_band,
+        CASE WHEN temperature_2m IS NULL THEN 'Unknown' WHEN temperature_2m < 32 THEN 'Freezing (<32)'
+             WHEN temperature_2m < 50 THEN 'Cold (32-49)' WHEN temperature_2m < 70 THEN 'Mild (50-69)' ELSE 'Warm (70+)' END AS temp_band,
         COALESCE(rain, 0.0) AS rain, COALESCE(snowfall, 0.0) AS snow,
         (%s) AS hr, (-CAST(adherence AS DOUBLE) / 60.0) AS delay_min,
         COALESCE(board, 0.0) + COALESCE(alight, 0.0) AS pax
       FROM r10
-      WHERE adherence IS NOT NULL AND (-CAST(adherence AS DOUBLE)/60.0) BETWEEN -15 AND 60
-        AND stop_seq IS NOT NULL AND (%s) <> 'Vikings (Excluded)'
-        AND %s AND %s AND %s AND %s AND %s AND %s
-    )", ev_cat_sql, hr_s, ev_cat_sql, cor_w, dir_w, mo_w, day_w, ev_w, win_w)
+      WHERE adherence IS NOT NULL AND (-CAST(adherence AS DOUBLE) / 60.0) BETWEEN -30 AND 30
+        AND stop_seq IS NOT NULL AND (%s) <> 'Vikings (Excluded)' AND %s
+    )", ev_cat_sql, hr_expr, ev_cat_sql, where_sql)
   }
 
-  cte <- reactive({ get_cte(TRUE, TRUE) })
+  cte <- reactive(build_cte())
   run_q <- function(sql_body, c_str = cte()) dbGetQuery(con, paste(c_str, sql_body))
-
   hr_data <- function(grp, c_str = cte()) {
-    n_cols <- length(strsplit(grp, ",")[[1]])
-    grp_idx <- paste(seq_len(n_cols), collapse = ",")
-    run_q(sprintf("SELECT %s, COUNT(*) AS n, ROUND(MEDIAN(delay_min), 2) AS val
-      FROM filtered_r10 WHERE %s GROUP BY %s HAVING COUNT(*) >= 250", grp, hr_in_sql, grp_idx), c_str) |>
+    idx <- paste(seq_len(length(strsplit(grp, ",")[[1]])), collapse = ",")
+    run_q(sprintf("SELECT %s, COUNT(*) AS n, ROUND(MEDIAN(delay_min), 2) AS val FROM filtered_r10 WHERE %s GROUP BY %s HAVING COUNT(*) >= 250", grp, hr_in_sql, idx), c_str) |>
       mutate(hr_fac = factor(hr, levels = hr_levels))
   }
 
   output$summary_txt <- renderText({
-    s <- run_q("SELECT COUNT(*) AS n, COUNT(DISTINCT dir||'-'||site_id) AS stops,
-      ROUND(MEDIAN(delay_min),2) AS p50, ROUND(QUANTILE_CONT(delay_min,0.9),2) AS p90,
-      ROUND(AVG(pax),2) AS pax FROM filtered_r10")
-    sprintf("Obs: %s | Stops: %s | Median: %s min | P90: %s min | Avg Pax: %s", s$n, s$stops, s$p50, s$p90, s$pax)
+    s <- run_q("SELECT COUNT(*) AS n, COUNT(DISTINCT dir || '-' || site_id) AS stops,
+      ROUND(MEDIAN(delay_min), 2) AS p50, ROUND(QUANTILE_CONT(delay_min, 0.9), 2) AS p90,
+      ROUND(AVG(pax), 2) AS pax, ROUND(100.0 * AVG(CASE WHEN delay_min BETWEEN -1 AND 5 THEN 1.0 ELSE 0.0 END), 1) AS otp
+      FROM filtered_r10")
+    sprintf("Obs: %s | Stops: %s | On-Time: %s%% | Median: %s min | P90: %s min | Avg Pax: %s", s$n, s$stops, s$otp, s$p50, s$p90, s$pax)
   })
 
   output$rq1_primary <- renderPlotly({
     if (input$rq1_mode == "temp") {
-      d <- hr_data("hr, temp_band")
-      d$temp_band <- factor(d$temp_band, levels = c("Freezing (<32)", "Cold (32-49)", "Mild (50-69)", "Warm (70+)", "Unknown"))
-      return(ggplotly(ggplot(d, aes(hr_fac, val, color = temp_band, group = temp_band)) +
-        geom_line() + geom_point() + labs(x = "Hour", y = "Median Delay (min)", color = NULL) + theme_minimal()))
+      d <- hr_data("hr, temp_band") |> mutate(temp_band = factor(temp_band, levels = c("Freezing (<32)", "Cold (32-49)", "Mild (50-69)", "Warm (70+)", "Unknown")))
+      return(ggplotly(plot_lines(d, "temp_band")))
     }
     if (input$rq1_mode == "monthly") {
-      mo <- run_q("SELECT ym, ev_cat, COUNT(*) AS n, ROUND(MEDIAN(delay_min), 2) AS val
-        FROM filtered_r10 WHERE ym IS NOT NULL AND ym <> '2026-12' GROUP BY 1, 2 ORDER BY 1, 2", get_cte(FALSE, TRUE))
-      base_map <- mo |>
-        filter(ev_cat == "No Event (Baseline)") |>
-        select(ym, base_val = val)
-      plot_df <- mo |>
-        left_join(base_map, by = "ym") |>
-        mutate(lift_val = round(val - base_val, 2))
-      if (input$ev %in% c("Timberwolves", "Twins", "Concerts")) {
-        plot_df <- filter(plot_df, ev_cat %in% c("No Event (Baseline)", input$ev))
-      }
+      mo <- run_q("SELECT ym, ev_cat, COUNT(*) AS n, ROUND(MEDIAN(delay_min), 2) AS val FROM filtered_r10 WHERE ym IS NOT NULL AND ym <> '2026-12' GROUP BY 1, 2 ORDER BY 1, 2", build_cte(FALSE, TRUE))
+      plot_df <- mo |> left_join(filter(mo, ev_cat == "No Event (Baseline)") |> select(ym, base_val = val), by = "ym") |> mutate(lift_val = round(val - base_val, 2))
+      if (input$ev %in% c("Timberwolves", "Twins", "Concerts")) plot_df <- filter(plot_df, ev_cat %in% c("No Event (Baseline)", input$ev))
       return(plot_ly(plot_df, x = ~ym, y = ~val, color = ~ev_cat, colors = ev_cols, type = "bar",
         customdata = ~paste0("n=", n, " | lift=", lift_val, "m"),
         hovertemplate = "%{x} | %{fullData.name}<br>Median Delay: %{y} min (%{customdata})<extra></extra>") |>
         layout(barmode = "group", xaxis = list(title = "Month", type = "category"), yaxis = list(title = "Median Delay (min)")))
     }
-    d <- run_q("SELECT dir_label,
+    d <- run_q(sprintf("SELECT dir_label,
       CASE WHEN ev_flag AND (hr BETWEEN 16 AND 23 OR hr = 0) THEN 'Event Evening'
-           WHEN snow > 0 OR temp_f <= 32 THEN 'Snow / Freezing'
-           WHEN rain > 0 THEN 'Rain' ELSE 'Clear Baseline' END AS regime,
-      COUNT(*) AS n, ROUND(QUANTILE_CONT(delay_min,0.1),2) AS q10, ROUND(QUANTILE_CONT(delay_min,0.25),2) AS q25,
-      ROUND(MEDIAN(delay_min),2) AS q50, ROUND(QUANTILE_CONT(delay_min,0.75),2) AS q75, ROUND(QUANTILE_CONT(delay_min,0.9),2) AS q90
-      FROM filtered_r10 GROUP BY 1,2 HAVING COUNT(*) >= 10")
-    ggplotly(ggplot(d, aes(y = regime)) +
-      geom_vline(xintercept = 0, linetype = "dashed") +
-      geom_segment(aes(x = q10, xend = q90, yend = regime)) +
-      geom_segment(aes(x = q25, xend = q75, yend = regime, color = regime), linewidth = 4) +
-      geom_point(aes(x = q50)) + facet_grid(dir_label ~ .) +
-      labs(x = "Delay (min)", y = NULL) + theme_minimal() + theme(legend.position = "none"))
+           WHEN snow > 0 OR temp_f <= 32 THEN 'Snow / Freezing' WHEN rain > 0 THEN 'Rain' ELSE 'Clear Baseline' END AS regime, %s
+      FROM filtered_r10 GROUP BY 1, 2 HAVING COUNT(*) >= 10", q_cols_sql))
+    ggplotly(plot_quantiles(d, "regime", facet_dir = TRUE))
   })
 
   output$rq1_events <- renderPlotly({
     if (input$rq1_ev_view == "by_type") {
-      d <- run_q("SELECT ev_cat, COUNT(*) AS n,
-        ROUND(QUANTILE_CONT(delay_min,0.1),2) AS q10, ROUND(QUANTILE_CONT(delay_min,0.25),2) AS q25,
-        ROUND(MEDIAN(delay_min),2) AS q50, ROUND(QUANTILE_CONT(delay_min,0.75),2) AS q75, ROUND(QUANTILE_CONT(delay_min,0.9),2) AS q90
-        FROM filtered_r10 GROUP BY 1 HAVING COUNT(*) >= 15 ORDER BY q50 ASC") |>
+      d <- run_q(sprintf("SELECT ev_cat, %s FROM filtered_r10 GROUP BY 1 HAVING COUNT(*) >= 15 ORDER BY q50 ASC", q_cols_sql)) |>
         mutate(ev_cat = factor(ev_cat, levels = ev_cat))
-      return(ggplotly(ggplot(d, aes(y = ev_cat)) +
-        geom_vline(xintercept = 0, linetype = "dashed") +
-        geom_segment(aes(x = q10, xend = q90, yend = ev_cat)) +
-        geom_segment(aes(x = q25, xend = q75, yend = ev_cat, color = ev_cat), linewidth = 4) +
-        geom_point(aes(x = q50)) + scale_color_manual(values = ev_cols, drop = FALSE) +
-        labs(x = "Delay (min)", y = NULL) + theme_minimal() + theme(legend.position = "none")))
+      return(ggplotly(plot_quantiles(d, "ev_cat", pal = ev_cols)))
     }
-    d <- hr_data("hr, CASE WHEN ev_flag THEN 'Events' ELSE 'Baseline' END AS grp")
-    ggplotly(ggplot(d, aes(hr_fac, val, color = grp, group = grp)) +
-      geom_line() + geom_point() + labs(x = "Hour", y = "Median Delay (min)", color = NULL) + theme_minimal())
+    ggplotly(plot_lines(hr_data("hr, CASE WHEN ev_flag THEN 'Events' ELSE 'Baseline' END AS grp"), "grp"))
   })
 
   step_by_site <- reactive({
@@ -255,40 +337,22 @@ server <- function(input, output, session) {
         delay_min - LAG(delay_min) OVER (PARTITION BY trip_date, dir, pattern_id, trip_id ORDER BY stop_seq) AS step_d,
         stop_seq - LAG(stop_seq) OVER (PARTITION BY trip_date, dir, pattern_id, trip_id ORDER BY stop_seq) AS seq_d
       FROM filtered_r10)
-      SELECT dir, dir_label, site_id, ANY_VALUE(stop) AS stop,
-        CAST(ROUND(MEDIAN(stop_seq)) AS INT) AS min_seq,
+      SELECT dir, dir_label, site_id, ANY_VALUE(stop) AS stop, CAST(ROUND(MEDIAN(stop_seq)) AS INT) AS min_seq,
         COUNT(*) AS n, ROUND(MEDIAN(step_d), 2) AS med_step, ROUND(AVG(pax), 2) AS avg_pax
-      FROM deltas WHERE seq_d = 1 AND step_d IS NOT NULL
-      GROUP BY 1, 2, 3 HAVING COUNT(*) >= 40 ORDER BY dir, min_seq")
+      FROM deltas WHERE seq_d = 1 AND step_d IS NOT NULL GROUP BY 1, 2, 3 HAVING COUNT(*) >= 40 ORDER BY dir, min_seq")
   })
 
   output$rq2_step_gain <- renderPlotly({
     d <- step_by_site()
-    p <- ggplot(d, aes(
-      x = min_seq,
-      y = med_step,
-      color = dir_label,
-      key = site_id,
-      text = paste0(
-        stop, " [site ", site_id, "] (seq ", min_seq, ")",
-        "<br>Median step change: ", med_step, " min | avg pax: ", avg_pax, " | n = ", n
-      )
-    )) +
+    if (!nrow(d)) return(plotly_empty())
+    p <- ggplot(d, aes(min_seq, med_step, color = dir_label, key = site_id,
+      text = paste0(stop, " [site ", site_id, "] (seq ", min_seq, ")<br>Median step change: ", med_step, " min | avg pax: ", avg_pax, " | n = ", n))) +
       geom_hline(yintercept = 0, linetype = "dashed", color = "gray55") +
       geom_segment(aes(xend = min_seq, y = 0, yend = med_step), linewidth = 0.8, alpha = 0.85) +
-      geom_point(size = 1.8) +
-      scale_color_manual(values = dir_cols, drop = FALSE) +
-      scale_x_continuous(breaks = seq(0, 75, by = 5)) +
-      facet_grid(dir_label ~ .) +
-      labs(
-        title = "Median Step Delay Change Across Stop Sequence",
-        x = "Stop Sequence",
-        y = "Median Step Change (min)",
-        color = NULL
-      ) +
-      theme_minimal(base_size = 11) +
-      theme(legend.position = "none")
-
+      geom_point(size = 1.8) + scale_color_manual(values = dir_cols, drop = FALSE) +
+      scale_x_continuous(breaks = seq(0, 75, by = 5)) + facet_grid(dir_label ~ .) +
+      labs(title = "Median Step Delay Change Across Stop Sequence", x = "Stop Sequence", y = "Median Step Change (min)", color = NULL) +
+      theme_minimal(base_size = 11) + theme(legend.position = "none")
     ggplotly(p, source = "step_gain", tooltip = "text")
   })
 
@@ -297,145 +361,115 @@ server <- function(input, output, session) {
     if (is.null(clk$key)) return(NULL)
     sid <- as.character(clk$key[1])
     st_row <- filter(step_by_site(), site_id == sid) |> slice_head(n = 1)
-    d <- run_q(sprintf("SELECT hr, ROUND(MEDIAN(delay_min),2) AS p50 FROM filtered_r10
-      WHERE site_id = %s AND %s GROUP BY 1 HAVING COUNT(*) >= 5", q_str(sid), hr_in_sql)) |>
+    if (!nrow(st_row)) return(NULL)
+    d <- run_q(sprintf("SELECT hr, ROUND(MEDIAN(delay_min), 2) AS p50 FROM filtered_r10 WHERE site_id = %s AND %s GROUP BY 1 HAVING COUNT(*) >= 5", sql_quote(sid), hr_in_sql)) |>
       arrange(match(hr, hr_levels))
-    if (!nrow(d)) return(NULL)
-    div(paste0("Site ", sid, " (", st_row$stop[1], ") hourly median: ", paste(d$hr, paste0(d$p50, "m"), sep = "=", collapse = ", ")))
+    if (nrow(d)) div(paste0("Site ", sid, " (", st_row$stop[1], ") hourly median: ", paste(d$hr, paste0(d$p50, "m"), sep = "=", collapse = ", ")))
+  })
+
+  stop_metrics_all <- reactive({
+    run_q(paste(stop_agg_sql, "FROM filtered_r10 GROUP BY 1, 2, 3 HAVING COUNT(*) >= 15 ORDER BY 1, 5")) |> add_levers()
   })
 
   stop_metrics <- reactive({
-    run_q("SELECT dir, dir_label, site_id, ANY_VALUE(stop) AS stop,
-      CAST(ROUND(MEDIAN(stop_seq)) AS INT) AS stop_seq,
-      MEDIAN(lat) AS lat, MEDIAN(lng) AS lng, COUNT(*) AS n,
-      ROUND(MEDIAN(delay_min),2) AS p50, ROUND(QUANTILE_CONT(delay_min,0.9),2) AS p90,
-      ROUND(AVG(pax),2) AS pax
-      FROM filtered_r10 GROUP BY 1,2,3 HAVING COUNT(*) >= 15 ORDER BY 1,5") |>
-      group_by(dir) |> arrange(stop_seq, site_id, .by_group = TRUE) |>
-      mutate(
-        sp_ft = round(pmin(
-          sqrt(((lat - lag(lat))*364000)^2 + ((lng - lag(lng))*257000)^2),
-          sqrt(((lead(lat) - lat)*364000)^2 + ((lead(lng) - lng)*257000)^2),
-          na.rm = TRUE
-        )),
-        lever = case_when(
-          pax < 1 & !is.na(sp_ft) & sp_ft <= 800 & p90 >= 6 ~ "Stop Consolidation",
-          pax >= 1 & pax < 2.5 & p90 >= 8 ~ "Signal Priority",
-          p50 >= 3.5 ~ "Schedule Runtime",
-          TRUE ~ "Monitor"
-        )
-      ) |> ungroup()
+    start_w <- if (input$start_status == "LATE_2") "start_delay >= 2" else "1=1"
+    out <- run_q(sprintf(", with_start AS (
+      SELECT *, FIRST_VALUE(delay_min) OVER (PARTITION BY trip_date, dir, pattern_id, trip_id ORDER BY stop_seq ASC) AS start_delay
+      FROM filtered_r10) %s FROM with_start WHERE %s GROUP BY 1, 2, 3 HAVING COUNT(*) >= 15 ORDER BY 1, 5", stop_agg_sql, start_w)) |>
+      add_levers() |> left_join(step_by_site() |> select(dir, site_id, med_step), by = c("dir", "site_id"))
+    if (input$step_sign == "POS") out <- filter(out, !is.na(med_step), med_step > 0)
+    if (input$step_sign == "NEG") out <- filter(out, !is.na(med_step), med_step < 0)
+    out
   })
 
   output$rq3_levers <- renderPlot({
-    d <- stop_metrics() |>
-      arrange(desc(p50)) |>
-      slice_head(n = 15) |>
-      mutate(
-        tag = paste0(ifelse(dir == "N", "NB", "SB"), " #", stop_seq, " ", substr(stop, 1, 18)),
-        lbl = factor(tag, levels = rev(tag))
-      )
-
-    ggplot(d, aes(y = lbl)) +
-      geom_col(aes(x = p50, fill = lever), width = 0.68) +
-      geom_point(aes(x = p90, shape = "P90 (90th pct)"), color = "#111111", size = 2.4) +
-      scale_fill_manual(values = lever_cols, drop = FALSE) +
-      scale_shape_manual(name = NULL, values = c("P90 (90th pct)" = 16)) +
-      labs(
-        title = "Top 15 Stops by Median Delay (Bars) & P90 Tail (Dots)",
-        x = "Minutes (+ = Late)",
-        y = NULL,
-        fill = "Lever"
-      ) +
-      guides(
-        fill = guide_legend(nrow = 2, byrow = TRUE, order = 1),
-        shape = guide_legend(order = 2)
-      ) +
-      theme_minimal(base_size = 11) +
-      theme(
-        axis.text.y = element_text(size = 9),
-        legend.position = "bottom",
-        legend.box = "vertical",
-        plot.margin = margin(t = 8, r = 16, b = 8, l = 8)
-      )
+    d <- stop_metrics()
+    validate(need(nrow(d) > 0, "No stops match the current Trip Start / Step Delay filter."))
+    plot_lever_bars(d, title = "Top 15 Stops by Median Delay (Bars) & P90 Tail (Dots)")
   })
 
   output$rq3_map <- renderLeaflet({
     st <- stop_metrics() |> filter(is.finite(lat), is.finite(lng))
-    pal_m <- colorNumeric("YlOrRd", domain = st$p50)
-    pal_l <- colorFactor(palette = unname(lever_cols), domain = names(lever_cols))
-    cols  <- if (input$map_color_mode == "metric") pal_m(st$p50) else pal_l(st$lever)
-    leaflet(st) |> addTiles() |>
+    if (!nrow(st)) return(leaflet() |> addTiles())
+
+    p50_rng <- range(st$p50, na.rm = TRUE)
+    if (!all(is.finite(p50_rng)) || diff(p50_rng) == 0) p50_rng <- c(0, 1)
+    pal_m <- colorNumeric("YlOrRd", domain = p50_rng, na.color = "#999999")
+    pal_l <- colorFactor(unname(lever_cols), domain = names(lever_cols), ordered = TRUE)
+    max_s <- suppressWarnings(max(abs(st$med_step), na.rm = TRUE))
+    if (!is.finite(max_s) || max_s == 0) max_s <- 0.5
+    pal_s <- colorNumeric(c("#2166AC", "#F7F7F7", "#B2182B"), domain = c(-max_s, max_s), na.color = "#999999")
+
+    cols <- switch(input$map_color_mode, "metric" = pal_m(st$p50), "step" = pal_s(st$med_step), pal_l(st$lever))
+    m <- leaflet(st) |> addTiles() |>
       addCircleMarkers(~lng, ~lat, radius = 6, color = "#222", weight = 1, fillOpacity = 0.85, fillColor = cols,
-        popup = ~paste0("<b>", stop, "</b> (", dir_label, " | site ", site_id, ")<br>Median: ", p50, "m | P90: ", p90, "m<br>Lever: ", lever))
+        popup = ~paste0("<b>", stop, "</b> (", dir_label, " | site ", site_id, ")<br>Median: ", p50, "m | P90: ", p90,
+                        "m<br>Step Δ: ", ifelse(is.na(med_step), "NA", paste0(med_step, "m")), "<br>Lever: ", lever))
+
+    switch(input$map_color_mode,
+      "step"   = m |> addLegend("bottomright", pal = pal_s, values = c(-max_s, max_s), title = "Step Δ (min)", opacity = 0.9),
+      "metric" = m |> addLegend("bottomright", pal = pal_m, values = p50_rng, title = "Median (min)", opacity = 0.9),
+      m |> addLegend("bottomright", pal = pal_l, values = factor(names(lever_cols), levels = names(lever_cols)), title = "Lever", opacity = 0.9))
   })
 
-  top_levers <- reactive({
-    stop_metrics() |> arrange(desc(p50)) |> slice_head(n = 15) |>
-      select(dir_label, site_id, stop_seq, stop, sp_ft, p50, p90, pax, lever, n)
-  })
-
+  top_levers <- reactive(stop_metrics() |> arrange(desc(p50)) |> slice_head(n = 15) |> select(dir_label, site_id, stop_seq, stop, sp_ft, p50, p90, med_step, pax, lever, n))
   output$rq3_lever_table <- renderTable(top_levers())
-  output$download_levers_csv <- downloadHandler(
-    filename = function() "route10_stops.csv",
-    content = function(file) write.csv(top_levers(), file, row.names = FALSE)
-  )
+  output$download_levers_csv <- downloadHandler(filename = function() "route10_stops.csv", content = function(file) write.csv(top_levers(), file, row.names = FALSE))
 
   output$rq4_hourly <- renderPlotly({
-    if (input$rq4_mode == "wd_we") {
-      d <- hr_data("hr, day_kind", get_cte(TRUE, FALSE))
-      return(ggplotly(ggplot(d, aes(hr_fac, val, color = day_kind, group = day_kind)) +
-        geom_line() + geom_point() + labs(x = "Hour", y = "Median Delay (min)", color = NULL) + theme_minimal()))
-    }
+    if (input$rq4_mode == "wd_we") return(ggplotly(plot_lines(hr_data("hr, day_kind", build_cte(TRUE, FALSE)), "day_kind")))
     d <- hr_data("hr, dir_label")
     if (input$rq4_mode == "spread") {
       sp <- inner_join(filter(d, dir_label == "Northbound") |> select(hr, nb = val),
                        filter(d, dir_label == "Southbound") |> select(hr, sb = val), by = "hr") |>
         mutate(hr_fac = factor(hr, levels = hr_levels), diff = round(nb - sb, 2))
-      return(ggplotly(ggplot(sp, aes(hr_fac, diff)) +
-        geom_hline(yintercept = 0, linetype = "dashed") + geom_col() + labs(x = "Hour", y = "NB - SB (min)") + theme_minimal()))
+      return(ggplotly(ggplot(sp, aes(hr_fac, diff)) + geom_hline(yintercept = 0, linetype = "dashed") + geom_col() + labs(x = "Hour", y = "NB - SB (min)") + theme_minimal()))
     }
-    ggplotly(ggplot(d, aes(hr_fac, val, color = dir_label, group = dir_label)) +
-      geom_line() + geom_point() + scale_color_manual(values = dir_cols, drop = FALSE) +
-      labs(x = "Hour", y = "Median Delay (min)", color = NULL) + theme_minimal())
+    ggplotly(plot_lines(d, "dir_label", pal = dir_cols))
   })
 
   output$rq4_paired <- renderPlotly({
-    trim_ends <- function(df) {
-      df <- arrange(df, stop_seq, site_id)
-      if (nrow(df) <= 4) return(df[0, ])
-      df[-c(1, 2, nrow(df) - 1, nrow(df)), ]
-    }
-    st <- stop_metrics() |> filter(is.finite(lat), is.finite(lng))
-    nb <- trim_ends(filter(st, dir == "N"))
-    sb <- trim_ends(filter(st, dir == "S"))
+    trim_ends <- function(df) { df <- arrange(df, stop_seq, site_id); if (nrow(df) <= 4) df[0, ] else df[-c(1, 2, nrow(df) - 1, nrow(df)), ] }
+    st <- stop_metrics_all() |> filter(is.finite(lat), is.finite(lng))
+    nb <- trim_ends(filter(st, dir == "N")); sb <- trim_ends(filter(st, dir == "S"))
     if (!nrow(nb) || !nrow(sb)) return(plotly_empty())
 
     df <- crossing(
-      nb |> transmute(i = row_number(), seq_n = stop_seq, lbl = paste0("#", stop_seq, " ", substr(stop, 1, 14)), nb_lat = lat, nb_lng = lng, nb_p50 = p50),
-      sb |> transmute(j = row_number(), sb_lat = lat, sb_lng = lng, sb_p50 = p50)
-    ) |>
-      mutate(d = sqrt((nb_lat - sb_lat)^2 + (nb_lng - sb_lng)^2)) |>
-      filter(d <= 0.005) |>
-      group_by(i) |>
-      slice_min(d, n = 1, with_ties = FALSE) |>
-      ungroup() |>
-      mutate(diff = round(nb_p50 - sb_p50, 2))
+      nb |> transmute(i = row_number(), seq_n = stop_seq, nb_stop = substr(stop, 1, 20), nb_lat = lat, nb_lng = lng, nb_p50 = p50),
+      sb |> transmute(j = row_number(), sb_stop = substr(stop, 1, 20), sb_lat = lat, sb_lng = lng, sb_p50 = p50)
+    ) |> mutate(d = sqrt((nb_lat - sb_lat)^2 + (nb_lng - sb_lng)^2)) |>
+      filter(d <= 0.005) |> group_by(i) |> slice_min(d, n = 1, with_ties = FALSE) |> ungroup() |>
+      group_by(seq_n) |>
+      summarise(nb_name = first(nb_stop), sb_name = first(sb_stop), diff = round(mean(nb_p50 - sb_p50), 2), .groups = "drop") |>
+      mutate(
+        worse_dir = ifelse(diff >= 0, "Northbound", "Southbound"),
+        lbl = ifelse(nb_name == sb_name, paste0("#", seq_n, " ", nb_name), paste0("#", seq_n, " ", nb_name, " / ", sb_name))
+      )
 
     if (!nrow(df)) return(plotly_empty())
     if ((input$rq4_pair_scope %||% "top10") != "all") df <- slice_max(df, abs(diff), n = 10, with_ties = FALSE)
     df <- arrange(df, seq_n)
 
-    plot_ly(x = unname(df$diff), y = unname(df$lbl), type = "bar", orientation = "h") |>
-      layout(
-        yaxis = list(categoryorder = "array", categoryarray = rev(unname(df$lbl)), title = ""),
-        xaxis = list(title = "NB - SB Median (min)", zeroline = TRUE)
-      )
+    plot_ly(df, x = ~diff, y = ~lbl, type = "bar", orientation = "h", color = ~worse_dir, colors = dir_cols,
+            hovertemplate = "%{y}<br>NB - SB: %{x} min (%{fullData.name} later)<extra></extra>") |>
+      layout(yaxis = list(categoryorder = "array", categoryarray = rev(df$lbl), title = ""),
+             xaxis = list(title = "NB - SB Median (min)", zeroline = TRUE),
+             legend = list(title = list(text = "Later Direction")))
+  })
+
+  nar_cte <- build_cte(unfiltered = TRUE)
+  output$nar_fig_hourly <- renderPlot(plot_lines(hr_data("hr, dir_label", nar_cte), "dir_label", pal = dir_cols, legend_pos = "top"))
+  output$nar_fig_events <- renderPlot({
+    d <- run_q(sprintf("SELECT ev_cat, %s FROM filtered_r10 GROUP BY 1 HAVING COUNT(*) >= 15 ORDER BY q50 ASC", q_cols_sql), nar_cte) |>
+      mutate(ev_cat = factor(ev_cat, levels = ev_cat))
+    plot_quantiles(d, "ev_cat", pal = ev_cols)
+  })
+  output$nar_fig_levers <- renderPlot({
+    run_q(paste(stop_agg_sql, "FROM filtered_r10 GROUP BY 1, 2, 3 HAVING COUNT(*) >= 15 ORDER BY 1, 5"), nar_cte) |>
+      add_levers() |> plot_lever_bars()
   })
 }
 
 shinyApp(ui, server)
 ```
-#AI Statement.
 
-#I used Gemini to help improve my visualizations, as well as minimize my code to make it much less to just look at, that meant eliminating a lot of repetition, and things that weren't incredibly useful.
