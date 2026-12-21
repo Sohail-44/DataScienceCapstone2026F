@@ -199,44 +199,54 @@ narrative_ui <- tags$article(
   tags$header(
     style = "border-bottom:1px solid #e2e8f0; padding-bottom:1.25rem; margin-bottom:1.75rem;",
     tags$h1("Diagnosing Route 10 Bus Delays: External Shocks vs. Chronic Hotspots", style = "margin-bottom:0.35rem; font-weight:700;"),
-    tags$p("Stop-level delay analysis of Metro Transit Route 10 (Jan 1 - Nov 30, 2026)", style = "color:#475569; font-size:1.05rem; margin-bottom:0.75rem;"),
-    tags$p(tags$strong("Group:"), " Dooley Kim and Sohail Mohamed Khan | ", tags$strong("Advisors:"), " Michaela Ahern and Jeremy Hop", style = "margin-bottom:0; font-size:0.95rem;")
+    tags$p("Stop-level delay analysis of Metro Transit Route 10 (Jan 1 - Nov 30, 2026; 55,752 trips; SD-20261117A)", style = "color:#475569; font-size:1.05rem; margin-bottom:0.75rem;"),
+    tags$p(tags$strong("Authors:"), " Dooley Kim and Sohail Mohamed Khan | ", tags$strong("Advisors:"), " Michaela Ahern and Jeremy Hop", style = "margin-bottom:0; font-size:0.95rem;")
   ),
   tags$section(
-    tags$h2("1. Project Overview", style = "font-size:1.35rem;"),
-    tags$p("We analyzed Metro Transit Route 10 from downtown Minneapolis (Leamington Ramp / Nicollet Mall) north through Northeast Minneapolis, Columbia Heights, and Fridley to Northtown Transit Center. Instead of just predicting how late a bus will be, we split one-off external disruptions (snow, rain, concerts, and Timberwolves/Twins games, excluding Vikings games) from recurring stop bottlenecks, dwell time, and schedule issues.")
+    tags$h2("1. Project Overview & Motivation", style = "font-size:1.35rem;"),
+    tags$p("We analyzed Metro Transit Route 10 from downtown Minneapolis (Leamington Ramp / Nicollet Mall) north through Northeast Minneapolis, Columbia Heights, and Fridley to Northtown Transit Center. Rather than treating late buses as a single uniform failure, we separate one-off external shocks (snow, freezing temperatures, rain, concerts, and Timberwolves or Twins games, excluding Vikings games due to small sample size) from recurring internal drivers such as stop spacing, boarding/alighting dwell time, and schedule carry-over."),
+    tags$p("The Explorer tab supports interactive filtering across direction, corridor, month, event category, day type, time window, delay status, trip-start lateness, and step-delay sign, paired with CSV export (route10_stops.csv) and this Narrative tab.")
   ),
   tags$section(
     tags$h2("2. Research Questions", style = "font-size:1.35rem;"),
     tags$ol(
-      tags$li(tags$strong("External vs. Internal (RQ1):"), " Which hours, days, months, and directions run latest, and how much comes from external shocks vs. internal factors?"),
-      tags$li(tags$strong("Hotspots & Late Starts (RQ2/RQ3):"), " Which stops consistently add delay, and how do all trips compare to trips that started 2+ minutes late?"),
-      tags$li(tags$strong("Planning:"), " Where would schedule runtime, signal priority, stop consolidation, or operational tweaks help most?")
-    ),
-    tags$p(tags$strong("Advisors:"), " Michaela Ahern flagged duplicates in raw GTFS pulls (~20M rows/month) and helped us get official Metro Transit stop-level records. Jeremy Hop explained how operations handle games and bunching with staged buses, which shaped our focus on dwell time per rider and planning levers.")
-  ),
-  tags$section(
-    tags$h2("3. Data & Cleaning", style = "font-size:1.35rem;"),
-    tags$p("We joined official Metro Transit stop-level records (Jan 1 - Nov 30, 2026; 55,752 trips; file SD-20261117A) with Twin Cities event schedules and Open-Meteo hourly weather in DuckDB/Parquet."),
-    tags$ul(
-      tags$li(tags$strong("Bad rows:"), " Dropped _schedBasedVehicle placeholders (~7.6%), deduplicated repeated polls, and excluded delays beyond +/-30 minutes (~91% kept)."),
-      tags$li(tags$strong("Types & tags:"), " Cast vehicle IDs to strings, parsed America/Chicago timestamps, split schedule periods when >=5% of weekday times changed, and fixed a bug marking 2.3M regular stops as time points."),
-      tags$li(tags$strong("Joins:"), " Excluded Vikings games, deduplicated multi-act concerts on the same venue/date, matched venues with Haversine distance, and left-joined hourly weather on clock_hour.")
+      tags$li(tags$strong("External vs. Internal (RQ1):"), " Which hours, days, months, and directions run latest, and how much lift comes from weather and events relative to baseline operations?"),
+      tags$li(tags$strong("Hotspots & Snowballing (RQ2/RQ3):"), " Which stops consistently add delay, and how do distributions shift when filtering to trips that started 2+ minutes late?"),
+      tags$li(tags$strong("Planning Levers:"), " Where do stop consolidation, signal priority, schedule runtime adjustments, or targeted monitoring offer the strongest return?")
     )
   ),
   tags$section(
-    tags$h2("4. Key Findings", style = "font-size:1.35rem;"),
+    tags$h2("3. Project Plan, Data Pipeline & Advisors", style = "font-size:1.35rem;"),
+    tags$p("We executed the project in four stages using DuckDB and Parquet: (1) ingesting official Metro Transit stop-level records (SD-20261117A), Open-Meteo hourly weather, and Twin Cities event schedules; (2) cleaning and feature engineering; (3) diagnostic and cross-validated modeling; and (4) interactive Shiny delivery."),
+    tags$ul(
+      tags$li(tags$strong("Bad rows & outliers:"), " Dropped _schedBasedVehicle placeholders (~7.6%), deduplicated repeated polls, and excluded delays beyond +/-30 minutes (~91% retained)."),
+      tags$li(tags$strong("Types, schedules & joins:"), " Cast vehicle IDs to strings, parsed America/Chicago timestamps, split schedule periods when >=5% of weekday times changed, fixed a bug mislabeling ~2.3M regular stops as time points, excluded Vikings games, deduplicated same-venue/same-date multi-act concerts, matched venues via Haversine distance, and left-joined hourly weather on clock_hour."),
+      tags$li(tags$strong("Advisors:"), " Michaela Ahern flagged duplicates in raw GTFS pulls (~20M rows/month) and helped obtain official stop-level records. Jeremy Hop explained how operations handle games and bunching with staged buses, shaping our dwell-time and lever heuristics.")
+    )
+  ),
+  tags$section(
+    tags$h2("4. Key Findings & Model Performance", style = "font-size:1.35rem;"),
     tags$p("Weekday evenings and Fridays (7 PM to midnight) average about 5 minutes late vs. ~2 minutes early morning. Across 2026, weekday lateness rises from ~2.2 min in January to ~4.0 min in August through October. Internally, incoming lateness (+0.49 min at the last stop per minute late at the first stop, snowballing past ~6 min) and dwell time (~10 s with zero riders, +20 s for the first rider, 4-7 s per additional rider) outweigh weather and event differences (~2.3 min baseline vs. ~2.5-2.9 min on event days)."),
     fig_box("nar_fig_hourly", "280px", "Figure 1: Hourly median delay by direction across Jan-Nov 2026 (Northbound vs. Southbound)."),
     fig_box("nar_fig_events", "250px", "Figure 2: Delay distribution (median dot, IQR bar, P10-P90 whisker) by event category (Vikings excluded)."),
     fig_box("nar_fig_levers", "380px", "Figure 3: Top 15 Northbound and Southbound stops by median delay across all trips (Jan-Nov 2026), colored by lever."),
-    tags$p("In date-grouped 5-fold CV for last-stop lateness, the Random Forest gets R² = 0.51 and MAE = 2.92 min (RMSE = 4.02 min), ahead of LASSO (R² = 0.36, MAE = 3.44 min, RMSE = 4.60 min) and a mean baseline (MAE = 4.43 min, RMSE = 5.73 min).")
+    tags$p("In date-grouped 5-fold CV for last-stop lateness, Random Forest achieves R² = 0.51 (MAE = 2.92 min, RMSE = 4.02 min), ahead of LASSO (R² = 0.36, MAE = 3.44 min, RMSE = 4.60 min) and a mean baseline (MAE = 4.43 min, RMSE = 5.73 min).")
   ),
   tags$section(
-    tags$h2("5. Limitations, Contributions & AI Statement", style = "font-size:1.35rem;"),
-    tags$p("We lack continuous traffic-speed, signal-timing, and door-open logs (~49% of variance is unexplained). The 2026 sample only covers one route in a mild winter, APC counts are estimates, delays past +/-30 min are excluded, and branching makes stop sequences dense."),
-    tags$p(tags$strong("Contributions:"), " Sohail Mohamed Khan led cleaning, decomposition, and modeling. Dooley Kim led weather/event integration, plots, the Shiny dashboard, and the narrative."),
-    tags$p(tags$strong("AI Statement:"), " Gemini was used to help refine visualizations, clean up repetitive code, and streamline the dashboard. All analytical decisions and interpretations are our own.")
+    tags$h2("5. Limitations & Ethical Considerations", style = "font-size:1.35rem;"),
+    tags$ul(
+      tags$li(tags$strong("Data & scope limits:"), " Missing continuous traffic-speed, signal-timing, and door-open logs leave ~49% of variance unexplained. The sample covers one route in a mild winter, APC counts are estimates, +/-30 min trimming censors extreme disruptions, and branching complicates stop sequences."),
+      tags$li(tags$strong("Equity & fairness:"), " Mechanical Stop Consolidation (pax < 1, spacing <= 800 ft, p90 >= 6) can harm older, disabled, or low-income riders along Route 10 if applied without accessibility and transfer reviews."),
+      tags$li(tags$strong("Privacy & governance:"), " Only aggregate stop/trip records are used (no PII tracking), and event exclusions plus minimum-count filters (>=15, >=40, >=250) are disclosed to support bias audits."),
+      tags$li(tags$strong("AI Statement:"), " Gemini assisted with refining visualizations, deduplicating code, and streamlining the dashboard; all analytical decisions and interpretations are our own.")
+    )
+  ),
+  tags$section(
+    tags$h2("6. Individual Contributions", style = "font-size:1.35rem;"),
+    tags$ul(
+      tags$li(tags$strong("Sohail Mohamed Khan:"), " Led cleaning, delay decomposition, stop-delta/propagation logic, and cross-validated modeling."),
+      tags$li(tags$strong("Dooley Kim:"), " Led weather/event integration, visualization design, Shiny dashboard engineering, and the narrative.")
+    )
   )
 )
 
